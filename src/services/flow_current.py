@@ -38,6 +38,16 @@ def _safe_updated_flow_cookies(owner, original) -> str:
 class CurrentFlowClientMixin:
     FRONTEND_ACCESS_TOKEN = "flow-frontend-cookie"
     CURRENT_IMAGE_MODELS = frozenset({"BELUGA", "HARBOR_SEAL", "GEM_PIX_2"})
+    NZLXG_PAYGATE_TIER_MAP = {
+        1: "PAYGATE_TIER_ONE",
+        2: "PAYGATE_TIER_TWO",
+        3: "PAYGATE_TIER_NOT_PAID",
+    }
+    NZLXG_SERVICE_TIER_MAP = {
+        1: "PAYGATE_TIER_NOT_PAID",
+        2: "PAYGATE_TIER_ONE",
+        3: "PAYGATE_TIER_TWO",
+    }
 
     def _get_runtime_config(self):
         raise NotImplementedError
@@ -196,6 +206,34 @@ class CurrentFlowClientMixin:
             project_id=project_id,
         )
 
+    @classmethod
+    def _extract_nzlxg_paygate_tier(
+        cls,
+        values: List[Any],
+        credits: int,
+    ) -> str:
+        if len(values) > 1:
+            raw_tier = values[1]
+            if isinstance(raw_tier, str) and raw_tier.strip() in {
+                "PAYGATE_TIER_NOT_PAID",
+                "PAYGATE_TIER_ONE",
+                "PAYGATE_TIER_TWO",
+            }:
+                return raw_tier.strip()
+            if isinstance(raw_tier, int) and not isinstance(raw_tier, bool):
+                mapped = cls.NZLXG_PAYGATE_TIER_MAP.get(raw_tier)
+                if mapped:
+                    return mapped
+        if len(values) > 3:
+            raw_service_tier = values[3]
+            if isinstance(raw_service_tier, int) and not isinstance(
+                raw_service_tier, bool
+            ):
+                mapped = cls.NZLXG_SERVICE_TIER_MAP.get(raw_service_tier)
+                if mapped:
+                    return mapped
+        return "PAYGATE_TIER_ONE" if credits > 0 else "PAYGATE_TIER_NOT_PAID"
+
     async def get_credits(
         self,
         at: str = "",
@@ -219,9 +257,7 @@ class CurrentFlowClientMixin:
         )
         return {
             "credits": credits,
-            "userPaygateTier": (
-                "PAYGATE_TIER_ONE" if credits > 0 else "PAYGATE_TIER_NOT_PAID"
-            ),
+            "userPaygateTier": self._extract_nzlxg_paygate_tier(values, credits),
             "frontendRpc": "nzlxg",
         }
 
