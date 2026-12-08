@@ -98,6 +98,7 @@ class ImageModelCatalogTests(unittest.TestCase):
     def test_current_default_and_lite_families_have_matching_variants(self):
         primary_prefix = "gemini-3.1-flash-image-"
         lite_prefix = "gemini-3.1-flash-lite-image-"
+        nb3_prefix = "gemini-nano-banana-3-"
         primary = {
             name: entry
             for name, entry in MODEL_CONFIG.items()
@@ -108,20 +109,32 @@ class ImageModelCatalogTests(unittest.TestCase):
             for name, entry in MODEL_CONFIG.items()
             if name.startswith(lite_prefix)
         }
+        nb3 = {
+            name: entry
+            for name, entry in MODEL_CONFIG.items()
+            if name.startswith(nb3_prefix)
+        }
         self.assertEqual(len(primary), 15)
         self.assertEqual(len(lite), 15)
+        self.assertEqual(len(nb3), 15)
         for name, entry in primary.items():
             counterpart = lite[name.replace(primary_prefix, lite_prefix, 1)]
+            nb3_counterpart = nb3[name.replace(primary_prefix, nb3_prefix, 1)]
             self.assertEqual(entry["model_name"], "BELUGA")
             self.assertEqual(counterpart["model_name"], "HARBOR_SEAL")
+            self.assertEqual(nb3_counterpart["model_name"], "BELUGA_THINKING_MED")
             self.assertEqual(entry["aspect_ratio"], counterpart["aspect_ratio"])
+            self.assertEqual(entry["aspect_ratio"], nb3_counterpart["aspect_ratio"])
             self.assertEqual(entry.get("upsample"), counterpart.get("upsample"))
+            self.assertEqual(entry.get("upsample"), nb3_counterpart.get("upsample"))
             self.assertTrue(entry["listed"])
             self.assertTrue(counterpart["listed"])
+            self.assertTrue(nb3_counterpart["listed"])
+            self.assertEqual(nb3_counterpart["display_name"], "Nano Banana 3")
         openai = {entry["id"] for entry in _get_openai_model_catalog()}
         gemini = _get_gemini_model_catalog()
-        self.assertTrue(set(primary) | set(lite) <= openai)
-        self.assertTrue(set(primary) | set(lite) <= set(gemini))
+        self.assertTrue(set(primary) | set(lite) | set(nb3) <= openai)
+        self.assertTrue(set(primary) | set(lite) | set(nb3) <= set(gemini))
         self.assertEqual(
             MODEL_CONFIG["gemini-3.0-pro-image-landscape"]["model_name"], "GEM_PIX_2"
         )
@@ -133,7 +146,7 @@ class ImageModelCatalogTests(unittest.TestCase):
                 for entry in MODEL_CONFIG.values()
                 if entry["type"] == "image"
             },
-            {"BELUGA", "HARBOR_SEAL", "GEM_PIX_2"},
+            {"BELUGA", "HARBOR_SEAL", "GEM_PIX_2", "BELUGA_THINKING_MED"},
         )
         for name in (
             "imagen-4.0-generate-preview-landscape",
@@ -154,6 +167,27 @@ class ImageModelCatalogTests(unittest.TestCase):
             model_config=MODEL_CONFIG,
         )
         self.assertEqual(resolved, "gemini-3.1-flash-lite-image-portrait-2k")
+
+    def test_nano_banana_3_base_alias_resolves_ratio_and_upsample(self):
+        for aspect, size, expected in (
+            ("square", None, "gemini-nano-banana-3-square"),
+            ("1:1", "1k", "gemini-nano-banana-3-square"),
+            ("16:9", "2k", "gemini-nano-banana-3-landscape-2k"),
+            ("portrait", "4k", "gemini-nano-banana-3-portrait-4k"),
+        ):
+            with self.subTest(aspect=aspect, size=size):
+                request = types.SimpleNamespace(
+                    generationConfig=types.SimpleNamespace(
+                        aspectRatio=aspect,
+                        imageSize=size,
+                    )
+                )
+                resolved = resolve_model_name(
+                    "gemini-nano-banana-3",
+                    request=request,
+                    model_config=MODEL_CONFIG,
+                )
+                self.assertEqual(resolved, expected)
 
 
 class ImageModelRolloutTests(unittest.IsolatedAsyncioTestCase):
@@ -242,7 +276,7 @@ class ImageModelRolloutTests(unittest.IsolatedAsyncioTestCase):
                 self.client._current_rpc.assert_awaited_once()
 
     async def test_lite_and_pro_not_found_never_switch_model_family(self):
-        for model in ("HARBOR_SEAL", "GEM_PIX_2"):
+        for model in ("HARBOR_SEAL", "GEM_PIX_2", "BELUGA_THINKING_MED"):
             with self.subTest(model=model):
                 self.setUp()
                 self.client._current_rpc.side_effect = RuntimeError(
@@ -261,7 +295,7 @@ class ImageModelRolloutTests(unittest.IsolatedAsyncioTestCase):
             ("IMAGE_ASPECT_RATIO_PORTRAIT_THREE_FOUR", 4),
         )
         for mode in ("browser", "personal"):
-            for model in ("BELUGA", "HARBOR_SEAL", "GEM_PIX_2"):
+            for model in ("BELUGA", "HARBOR_SEAL", "GEM_PIX_2", "BELUGA_THINKING_MED"):
                 for aspect, aspect_enum in aspects:
                     for references in (None, [{"name": "reference"}]):
                         with self.subTest(
