@@ -103,6 +103,7 @@ class ImageModelCatalogTests(unittest.TestCase):
             name: entry
             for name, entry in MODEL_CONFIG.items()
             if name.startswith(primary_prefix)
+            and not name.startswith("gemini-3.1-flash-image-thinking-")
         }
         lite = {
             name: entry
@@ -114,40 +115,64 @@ class ImageModelCatalogTests(unittest.TestCase):
             for name, entry in MODEL_CONFIG.items()
             if name.startswith(nb3_prefix)
         }
-        self.assertEqual(len(primary), 15)
-        self.assertEqual(len(lite), 15)
+        self.assertEqual(len(primary), 56)
+        self.assertEqual(len(lite), 56)
         self.assertEqual(len(nb3), 15)
+        for name, entry in nb3.items():
+            counterpart = primary[name.replace(nb3_prefix, primary_prefix, 1)]
+            self.assertEqual(entry["model_name"], "BELUGA_THINKING_MED")
+            self.assertEqual(entry["aspect_ratio"], counterpart["aspect_ratio"])
+            self.assertEqual(entry.get("upsample"), counterpart.get("upsample"))
+            self.assertTrue(entry["listed"])
+            self.assertEqual(entry["display_name"], "Nano Banana 3")
         for name, entry in primary.items():
             counterpart = lite[name.replace(primary_prefix, lite_prefix, 1)]
-            nb3_counterpart = nb3[name.replace(primary_prefix, nb3_prefix, 1)]
             self.assertEqual(entry["model_name"], "BELUGA")
             self.assertEqual(counterpart["model_name"], "HARBOR_SEAL")
-            self.assertEqual(nb3_counterpart["model_name"], "BELUGA_THINKING_MED")
             self.assertEqual(entry["aspect_ratio"], counterpart["aspect_ratio"])
-            self.assertEqual(entry["aspect_ratio"], nb3_counterpart["aspect_ratio"])
             self.assertEqual(entry.get("upsample"), counterpart.get("upsample"))
-            self.assertEqual(entry.get("upsample"), nb3_counterpart.get("upsample"))
-            self.assertTrue(entry["listed"])
-            self.assertTrue(counterpart["listed"])
-            self.assertTrue(nb3_counterpart["listed"])
-            self.assertEqual(nb3_counterpart["display_name"], "Nano Banana 3")
+            self.assertFalse(entry["listed"])
+            self.assertFalse(counterpart["listed"])
         openai = {entry["id"] for entry in _get_openai_model_catalog()}
         gemini = _get_gemini_model_catalog()
-        self.assertTrue(set(primary) | set(lite) | set(nb3) <= openai)
-        self.assertTrue(set(primary) | set(lite) | set(nb3) <= set(gemini))
+        self.assertIn("nano-banana-3", openai)
+        self.assertIn("gemini-3.1-flash-image", openai)
+        self.assertIn("gemini-3.1-flash-lite-image", openai)
+        self.assertIn("gemini-3.0-pro-image", openai)
+        self.assertTrue(set(nb3) <= openai)
+        self.assertTrue(set(nb3) <= set(gemini))
+        self.assertIn("nano-banana-3", gemini)
+        self.assertIn("gemini-3.1-flash-image", gemini)
+        self.assertIn("gemini-3.1-flash-lite-image", gemini)
+        self.assertIn("gemini-3.0-pro-image", gemini)
+        self.assertTrue((set(primary) | set(lite)).isdisjoint(openai))
+        self.assertTrue((set(primary) | set(lite)).isdisjoint(set(gemini)))
         self.assertEqual(
             MODEL_CONFIG["gemini-3.0-pro-image-landscape"]["model_name"], "GEM_PIX_2"
         )
 
     def test_catalog_only_references_current_image_fields(self):
+        catalog_image_models = {
+            entry["model_name"]
+            for entry in MODEL_CONFIG.values()
+            if entry["type"] == "image"
+        }
         self.assertEqual(
+            catalog_image_models,
             {
-                entry["model_name"]
-                for entry in MODEL_CONFIG.values()
-                if entry["type"] == "image"
+                "BELUGA",
+                "BELUGA_THINKING_MED",
+                "HARBOR_SEAL",
+                "GEM_PIX_2",
             },
-            {"BELUGA", "HARBOR_SEAL", "GEM_PIX_2", "BELUGA_THINKING_MED"},
         )
+        self.assertTrue(
+            catalog_image_models.issubset(FlowClient.CURRENT_IMAGE_MODELS),
+            f"Unknown upstream image models in MODEL_CONFIG: "
+            f"{catalog_image_models - set(FlowClient.CURRENT_IMAGE_MODELS)}",
+        )
+        self.assertNotIn("BELUGA_THINKING_LOW", FlowClient.CURRENT_IMAGE_MODELS)
+        self.assertNotIn("BELUGA_THINKING_HIGH", FlowClient.CURRENT_IMAGE_MODELS)
         for name in (
             "imagen-4.0-generate-preview-landscape",
             "imagen-4.0-generate-preview-portrait",

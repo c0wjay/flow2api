@@ -104,6 +104,14 @@ async def lifespan(app: FastAPI):
     # Check if database exists (determine if first startup)
     is_first_startup = not db.db_exists()
 
+    if not is_first_startup:
+        try:
+            interrupted = await db.fail_orphaned_request_logs()
+            if interrupted:
+                print(f"Marked {interrupted} interrupted requests as failed after restart.")
+        except Exception as exc:
+            print(f"Warning: could not finalize interrupted request logs: {exc}")
+
     # Initialize database tables structure
     await db.init_db()
 
@@ -233,8 +241,10 @@ async def lifespan(app: FastAPI):
 
     # Shutdown
     print("Flow2API Shutting down...")
-    # Stop file cache cleanup task
+    # Stop file cache cleanup task & close pooled sessions/connections
     await generation_handler.file_cache.stop_cleanup_task()
+    await generation_handler.file_cache.close()
+    await routes.close_http_sessions()
     # Stop auto-unban task
     auto_unban_task_handle.cancel()
     try:
@@ -246,13 +256,14 @@ async def lifespan(app: FastAPI):
     if browser_service:
         await browser_service.close()
         print("Browser captcha service closed")
+    await db.close()
     print("File cache cleanup task stopped")
     print("429 auto-unban task stopped")
     print("Protocol token refresher stopped")
 
 
 # Initialize components
-db = Database()
+db = Database(pool_connections=True)
 proxy_manager = ProxyManager(db)
 flow_client = FlowClient(proxy_manager, db)
 token_manager = TokenManager(db, flow_client)

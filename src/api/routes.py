@@ -1,14 +1,24 @@
 """API routes for OpenAI-compatible and Gemini generateContent endpoints."""
 
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from functools import wraps
+from typing import Any, AsyncGenerator, Dict, List, Optional
+import asyncio
+import inspect
+import math
+import os
 import base64
 import json
 import mimetypes
 import re
+import time
 from urllib.parse import urlparse
 
+import anyio
 from curl_cffi.requests import AsyncSession
+from pydantic import BaseModel
 from fastapi import (
     APIRouter,
     Depends,
@@ -18,21 +28,55 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.routing import APIRoute
 
 from ..core.auth import AuthManager, verify_api_key_flexible
 from ..core.logger import debug_logger
-from ..core.model_resolver import get_base_model_aliases, resolve_model_name
+from ..core.model_resolver import (
+    ASPECT_RATIO_MAP,
+    extract_generation_extras,
+    get_base_model_aliases,
+    resolve_model_name,
+)
 from ..core.models import (
     ChatCompletionRequest,
     ChatMessage,
     GeminiContent,
     GeminiGenerateContentRequest,
 )
-from ..services.generation_handler import MODEL_CONFIG, GenerationHandler
+from ..services.image_tools import (
+    ImageDecodeError,
+    LayerDownloadError,
+    download_and_package_layers,
+    enrich_segments_result,
+)
+from ..services.generation_handler import (
+    MODEL_CONFIG,
+    GenerationHandler,
+    source_video_validation_error,
+)
 from ..services.browser_captcha_extension import ExtensionCaptchaService
+from ..services.drain_manager import GenerationDrainingError, drain_manager
 
-router = APIRouter()
+_response_stack: ContextVar[Optional[AsyncExitStack]] = ContextVar(
+    "response_stack", default=None
+)
+
+
+class _DrainAwareRoute(APIRoute):
+    async def handle(self, scope, receive, send):
+        # Include response serialization, HTTP exception handlers and the final
+        # ASGI send. Admission still happens after authentication in _drain_guard.
+        async with AsyncExitStack() as stack:
+            token = _response_stack.set(stack)
+            try:
+                await super().handle(scope, receive, send)
+            finally:
+                _response_stack.reset(token)
+
+
+router = APIRouter(route_class=_DrainAwareRoute)
 
 MARKDOWN_IMAGE_RE = re.compile(r"!\[.*?\]\((.*?)\)")
 HTML_VIDEO_RE = re.compile(r"<video[^>]+src=['\"](.*?)['\"]", re.IGNORECASE)
@@ -70,7 +114,9 @@ GEMINI_STATUS_MAP = {
     403: "PERMISSION_DENIED",
     404: "NOT_FOUND",
     409: "ABORTED",
+    410: "FAILED_PRECONDITION",
     429: "RESOURCE_EXHAUSTED",
+    499: "CANCELLED",
     500: "INTERNAL",
     502: "UNAVAILABLE",
     503: "UNAVAILABLE",
@@ -79,6 +125,147 @@ GEMINI_STATUS_MAP = {
 
 # Dependency injection will be set up in main.py
 generation_handler: GenerationHandler = None
+_MODEL_CATALOG_CACHE: Dict[str, Any] = {"signature": None}
+_SHARED_MEDIA_SESSION: Optional[AsyncSession] = None
+_SHARED_MEDIA_SESSION_LOOP: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _positive_interval(default: float, *names: str) -> float:
+    for name in names:
+        raw = os.getenv(name)
+        if raw:
+            try:
+                value = float(raw)
+            except ValueError:
+                continue
+            if math.isfinite(value) and value > 0:
+                return value
+    return default
+
+
+def _get_disconnect_check_interval() -> float:
+    return _positive_interval(
+        1.0, "FLOW2API_DISCONNECT_CHECK_SECONDS", "FLOW2API_NON_STREAM_DISCONNECT_CHECK_SECONDS"
+    )
+
+
+async def _cancel_and_await_task(task: asyncio.Task) -> None:
+    """Join the cancelled request before releasing it to the caller."""
+    if not task.done():
+        task.cancel()
+    with anyio.CancelScope(shield=True):
+        completion = asyncio.gather(task, return_exceptions=True)
+        try:
+            await asyncio.shield(completion)
+        except asyncio.CancelledError:
+            await completion
+            raise
+
+
+def _get_shared_media_session() -> AsyncSession:
+    global _SHARED_MEDIA_SESSION, _SHARED_MEDIA_SESSION_LOOP
+    loop = asyncio.get_running_loop()
+    if _SHARED_MEDIA_SESSION is None or _SHARED_MEDIA_SESSION_LOOP is not loop:
+        _SHARED_MEDIA_SESSION = AsyncSession()
+        _SHARED_MEDIA_SESSION_LOOP = loop
+    return _SHARED_MEDIA_SESSION
+
+
+async def close_http_sessions() -> None:
+    global _SHARED_MEDIA_SESSION, _SHARED_MEDIA_SESSION_LOOP
+    session = _SHARED_MEDIA_SESSION
+    loop = _SHARED_MEDIA_SESSION_LOOP
+    _SHARED_MEDIA_SESSION = None
+    _SHARED_MEDIA_SESSION_LOOP = None
+    if session is None:
+        return
+    try:
+        current_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        current_loop = None
+    if current_loop is not None and loop is current_loop:
+        try:
+            await session.close()
+        except Exception:
+            pass
+
+
+def _ensure_model_catalog_cache() -> Dict[str, Any]:
+    signature = (
+        len(MODEL_CONFIG),
+        sum(
+            1
+            for cfg in MODEL_CONFIG.values()
+            if cfg.get("listed", True) and not cfg.get("deprecated", False)
+        ),
+        sum(1 for cfg in MODEL_CONFIG.values() if cfg.get("deprecated", False)),
+    )
+    if _MODEL_CATALOG_CACHE.get("signature") == signature:
+        return _MODEL_CATALOG_CACHE
+
+    openai_catalog: List[Dict[str, str]] = []
+    gemini_catalog: Dict[str, str] = {}
+    for model_id, model_config in MODEL_CONFIG.items():
+        if not model_config.get("listed", True) or model_config.get("deprecated", False):
+            continue
+        description = _build_model_description(model_config)
+        openai_catalog.append({"id": model_id, "description": description})
+        gemini_catalog.setdefault(model_id, description)
+
+    openai_payload = {
+        "object": "list",
+        "data": [
+            {
+                "id": item["id"],
+                "object": "model",
+                "owned_by": "flow2api",
+                "description": item["description"],
+                **(
+                    {"capabilities": {"max_image_variants": 4}}
+                    if (MODEL_CONFIG.get(item["id"]) or {}).get("type") == "image"
+                    else {}
+                ),
+            }
+            for item in openai_catalog
+        ],
+    }
+    gemini_payload = {
+        "models": [
+            _build_gemini_model_resource(model_id, description)
+            for model_id, description in gemini_catalog.items()
+        ]
+    }
+    aliases_payload = {
+        "object": "list",
+        "data": [
+            {
+                "id": alias_id,
+                "object": "model",
+                "owned_by": "flow2api",
+                "description": description,
+                "is_alias": True,
+            }
+            for alias_id, description in get_base_model_aliases().items()
+        ],
+    }
+    _MODEL_CATALOG_CACHE.clear()
+    _MODEL_CATALOG_CACHE.update(
+        {
+            "signature": signature,
+            "openai_catalog": openai_catalog,
+            "gemini_catalog": gemini_catalog,
+            "openai_bytes": json.dumps(
+                openai_payload, ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8"),
+            "gemini_bytes": json.dumps(
+                gemini_payload, ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8"),
+            "aliases_bytes": json.dumps(
+                aliases_payload, ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8"),
+        }
+    )
+    return _MODEL_CATALOG_CACHE
 
 
 @dataclass
@@ -90,6 +277,14 @@ class NormalizedGenerationRequest:
     images: List[bytes]
     messages: Optional[List[ChatMessage]] = None
     video_media_id: Optional[str] = None
+    thinking_level: Optional[str] = None
+    segment_edits: Optional[List[Any]] = None
+    aspect_ratio_override: Optional[str] = None
+    image_count: Optional[int] = None
+    separate_image_choices: bool = False
+    project_id: Optional[str] = None
+    project_name: Optional[str] = None
+    source_videos: Optional[List[bytes]] = None
 
 
 def set_generation_handler(handler: GenerationHandler):
@@ -114,38 +309,26 @@ def _build_model_description(model_config: Dict[str, Any]) -> str:
     description = f"{model_config['type'].capitalize()} generation"
     if model_config["type"] == "image":
         description += f" - {model_config['model_name']}"
-    else:
+    elif model_config.get("model_key"):
         description += f" - {model_config['model_key']}"
+    elif model_config.get("model_name"):
+        description += f" - {model_config['model_name']}"
     return description
 
 
 def _get_openai_model_catalog() -> List[Dict[str, str]]:
     """Collect OpenAI-compatible model list entries."""
-    return [
-        {
-            "id": model_id,
-            "description": _build_model_description(model_config),
-        }
-        for model_id, model_config in MODEL_CONFIG.items()
-        if model_config.get("listed", True)
-    ]
+    return list(_ensure_model_catalog_cache()["openai_catalog"])
 
 
 def _get_gemini_model_catalog() -> Dict[str, str]:
     """Collect Gemini-compatible model metadata for /models endpoints."""
-    catalog: Dict[str, str] = {}
-
-    for model_id, model_config in MODEL_CONFIG.items():
-        if not model_config.get("listed", True):
-            continue
-        catalog.setdefault(model_id, _build_model_description(model_config))
-
-    return catalog
+    return dict(_ensure_model_catalog_cache()["gemini_catalog"])
 
 
 def _build_gemini_model_resource(model_id: str, description: str) -> Dict[str, Any]:
     """Build a Gemini-compatible model resource payload."""
-    return {
+    resource: Dict[str, Any] = {
         "name": f"models/{model_id}",
         "displayName": model_id,
         "description": description,
@@ -157,6 +340,9 @@ def _build_gemini_model_resource(model_id: str, description: str) -> Dict[str, A
             "streamGenerateContent",
         ],
     }
+    if (MODEL_CONFIG.get(model_id) or {}).get("type") == "image":
+        resource["maxCandidateCount"] = 4
+    return resource
 
 
 def _decode_data_url(data_url: str) -> tuple[str, bytes]:
@@ -193,7 +379,7 @@ async def retrieve_image_data(url: str) -> Optional[bytes]:
             local_file_path = file_cache.cache_dir / filename
 
             if local_file_path.exists() and local_file_path.is_file():
-                data = local_file_path.read_bytes()
+                data = await asyncio.to_thread(local_file_path.read_bytes)
                 if data:
                     return data
     except Exception as exc:
@@ -207,30 +393,80 @@ async def retrieve_image_data(url: str) -> Optional[bytes]:
         debug_logger.log_warning(f"[CONTEXT] 图片下载代理解析失败: {str(exc)}")
 
     try:
-        async with AsyncSession() as session:
-            response = await session.get(
-                url,
-                timeout=60,
-                proxies={"http": proxy_url, "https": proxy_url} if proxy_url else None,
-                headers={
-                    "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-                    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-                    "Accept-Encoding": "gzip, deflate, br",
-                    "Connection": "keep-alive",
-                    "Referer": "https://flow.google.com/",
-                },
-                impersonate="chrome120",
-                verify=False,
-            )
-            if response.status_code == 200 and response.content:
-                return response.content
-            debug_logger.log_warning(
-                f"[CONTEXT] 图片下载失败，状态码: {response.status_code}"
-            )
+        session = _get_shared_media_session()
+        response = await session.get(
+            url,
+            timeout=60,
+            proxies={"http": proxy_url, "https": proxy_url} if proxy_url else None,
+            headers={
+                "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                "Accept-Encoding": "gzip, deflate, br",
+                "Connection": "keep-alive",
+                "Referer": "https://flow.google.com/",
+            },
+            impersonate="chrome120",
+            verify=False,
+        )
+        if response.status_code == 200 and response.content:
+            return response.content
+        debug_logger.log_warning(
+            f"[CONTEXT] 图片下载失败，状态码: {response.status_code}"
+        )
     except Exception as exc:
         debug_logger.log_error(f"[CONTEXT] 图片下载异常: {str(exc)}")
 
     return None
+
+
+def _redact_uri_fallback(cleaned: str) -> str:
+    """Conservatively redact userinfo, query, and fragment when urlparse fails."""
+    scheme, rest = cleaned.split("://", 1)
+    no_fragment = rest.split("#", 1)[0]
+    has_query = "?" in no_fragment
+    before_query = no_fragment.split("?", 1)[0]
+    if "/" in before_query:
+        authority, path = before_query.split("/", 1)
+        path = f"/{path}"
+    else:
+        authority, path = before_query, ""
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    rebuilt = f"{scheme}://{authority}{path}"
+    if has_query:
+        rebuilt = f"{rebuilt}?<redacted>"
+    return rebuilt
+
+
+def _format_untrusted_uri_for_error(uri: str, max_len: int = 160) -> str:
+    """Sanitize and bound untrusted URI strings before echoing them in HTTP 400 details."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(uri)).strip()
+    lowered = cleaned.lower()
+    if "://" in cleaned and not lowered.startswith("data:"):
+        try:
+            parsed = urlparse(cleaned)
+            host = parsed.hostname or ""
+        except ValueError:
+            cleaned = _redact_uri_fallback(cleaned)
+        else:
+            if parsed.scheme:
+                if ":" in host and not host.startswith("["):
+                    host = f"[{host}]"
+                try:
+                    port = parsed.port
+                except ValueError:
+                    port = None
+                netloc = f"{host}:{port}" if port is not None else host
+                rebuilt = f"{parsed.scheme}://{netloc}{parsed.path}"
+                if parsed.query:
+                    rebuilt = f"{rebuilt}?<redacted>"
+                cleaned = rebuilt
+            else:
+                cleaned = _redact_uri_fallback(cleaned)
+
+    if len(cleaned) > max_len:
+        return f"{cleaned[:max_len]}... (truncated, {len(uri)} chars total)"
+    return cleaned
 
 
 async def _load_image_bytes_from_uri(uri: str) -> bytes:
@@ -245,9 +481,11 @@ async def _load_image_bytes_from_uri(uri: str) -> bytes:
         image_bytes = await retrieve_image_data(uri)
         if image_bytes:
             return image_bytes
-        raise HTTPException(status_code=400, detail=f"Failed to load image from {uri}")
+        safe_uri = _format_untrusted_uri_for_error(uri)
+        raise HTTPException(status_code=400, detail=f"Failed to load image from {safe_uri}")
 
-    raise HTTPException(status_code=400, detail=f"Unsupported image URI: {uri}")
+    safe_uri = _format_untrusted_uri_for_error(uri)
+    raise HTTPException(status_code=400, detail=f"Unsupported image URI: {safe_uri}")
 
 
 def _coerce_gemini_contents(raw_contents: Optional[List[Any]]) -> List[GeminiContent]:
@@ -398,6 +636,8 @@ async def _extract_prompt_and_images_from_gemini_contents(
                 prompt_parts.append(text)
         elif part.inlineData is not None:
             mime_type = part.inlineData.mimeType.lower()
+            if mime_type.startswith("video/"):
+                continue  # collected by _extract_source_videos_from_gemini_contents
             if not mime_type.startswith("image/"):
                 raise HTTPException(
                     status_code=400,
@@ -405,6 +645,9 @@ async def _extract_prompt_and_images_from_gemini_contents(
                 )
             images.append(base64.b64decode(part.inlineData.data))
         elif part.fileData is not None:
+            file_uri = (part.fileData.fileUri or "").strip()
+            if file_uri.startswith("extend://"):
+                continue
             mime_type = (part.fileData.mimeType or "").lower()
             if mime_type and not mime_type.startswith("image/"):
                 raise HTTPException(
@@ -415,6 +658,99 @@ async def _extract_prompt_and_images_from_gemini_contents(
 
     prompt = "\n".join(part for part in prompt_parts if part).strip()
     return prompt, images
+
+
+def _extract_source_videos_from_gemini_contents(
+    contents: List[GeminiContent],
+) -> List[bytes]:
+    """Inline video parts of the last user turn: the source clip of an Omni video edit."""
+    if not contents:
+        return []
+    target_content = next(
+        (
+            content
+            for content in reversed(contents)
+            if (content.role or "user") == "user"
+        ),
+        contents[-1],
+    )
+    videos = []
+    for part in target_content.parts:
+        data = part.inlineData
+        if not data or not data.mimeType.lower().startswith("video/"):
+            continue
+        try:
+            video = base64.b64decode(data.data, validate=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="源视频的 Base64 编码无效。") from exc
+        if not video:
+            raise HTTPException(status_code=400, detail="源视频不能为空。")
+        videos.append(video)
+    return videos
+
+
+def _validate_source_videos(model: str, source_videos: List[bytes]) -> None:
+    error = source_video_validation_error(MODEL_CONFIG.get(model) or {}, len(source_videos))
+    if error:
+        raise HTTPException(status_code=400, detail=error)
+
+
+def _extract_gemini_video_media_id(
+    request: GeminiGenerateContentRequest,
+    contents: List[GeminiContent],
+) -> Optional[str]:
+    """Extract optional source video media ID for extend requests in Gemini format."""
+    for content in reversed(contents or []):
+        for part in getattr(content, "parts", None) or []:
+            file_data = getattr(part, "fileData", None)
+            file_uri = str(getattr(file_data, "fileUri", "") or "").strip()
+            if file_uri.startswith("extend://"):
+                return file_uri[len("extend://"):].strip() or None
+
+    def _read_media_id(container: Any) -> Optional[str]:
+        if container is None:
+            return None
+        if isinstance(container, dict):
+            video_cfg = container.get("videoConfig") or container.get("video_config")
+            sources = (video_cfg, container)
+        else:
+            video_cfg = getattr(container, "videoConfig", None) or getattr(
+                container, "video_config", None
+            )
+            extra_c = getattr(container, "__pydantic_extra__", None) or {}
+            if video_cfg is None and isinstance(extra_c, dict):
+                video_cfg = extra_c.get("videoConfig") or extra_c.get("video_config")
+            sources = (video_cfg, container, extra_c)
+
+        for src in sources:
+            if not src:
+                continue
+            for key in ("videoMediaId", "video_media_id", "mediaGenerationId"):
+                val = (
+                    src.get(key)
+                    if isinstance(src, dict)
+                    else getattr(src, key, None)
+                )
+                if val:
+                    return str(val).strip() or None
+        return None
+
+    gen_cfg = getattr(request, "generationConfig", None)
+    found = _read_media_id(gen_cfg)
+    if found:
+        return found
+
+    extra = getattr(request, "__pydantic_extra__", None) or {}
+    if isinstance(extra, dict):
+        gen_raw = extra.get("generationConfig")
+        if not isinstance(gen_raw, dict):
+            extra_body = extra.get("extra_body") or extra.get("extraBody")
+            if isinstance(extra_body, dict):
+                gen_raw = extra_body.get("generationConfig")
+        found = _read_media_id(gen_raw) or _read_media_id(extra)
+        if found:
+            return found
+    return None
 
 
 def _resolve_request_model(
@@ -445,9 +781,17 @@ def _get_request_base_url(request: Request) -> Optional[str]:
     return f"{proto}://{host}"
 
 
+def _request_generation_extras(request: Any) -> Dict[str, Any]:
+    try:
+        return extract_generation_extras(request)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 async def _normalize_openai_request(
     request: ChatCompletionRequest,
 ) -> NormalizedGenerationRequest:
+    extras = _request_generation_extras(request)
     if request.messages:
         (
             prompt,
@@ -467,6 +811,13 @@ async def _normalize_openai_request(
             images=images,
             messages=request.messages,
             video_media_id=video_media_id,
+            thinking_level=extras.get("thinking_level"),
+            segment_edits=extras.get("segment_edits"),
+            aspect_ratio_override=extras.get("aspect_ratio"),
+            image_count=extras.get("image_count"),
+            separate_image_choices=extras["separate_image_choices"],
+            project_id=extras.get("project_id"),
+            project_name=extras.get("project_name"),
         )
 
     if request.contents:
@@ -476,6 +827,13 @@ async def _normalize_openai_request(
         )
         normalized = await _normalize_gemini_request(request.model, gemini_request)
         normalized.messages = request.messages
+        if extras.get("image_count") is not None:
+            normalized.image_count = extras["image_count"]
+            normalized.separate_image_choices = extras["separate_image_choices"]
+        if normalized.project_id is None and extras.get("project_id") is not None:
+            normalized.project_id = extras.get("project_id")
+        if normalized.project_name is None and extras.get("project_name") is not None:
+            normalized.project_name = extras.get("project_name")
         return normalized
 
     raise HTTPException(status_code=400, detail="Messages or contents cannot be empty")
@@ -485,13 +843,19 @@ async def _normalize_gemini_request(
     model: str,
     request: GeminiGenerateContentRequest,
 ) -> NormalizedGenerationRequest:
+    extras = _request_generation_extras(request)
     prompt, images = await _extract_prompt_and_images_from_gemini_contents(
         request.contents
     )
+    video_media_id = _extract_gemini_video_media_id(request, request.contents)
+    source_videos = _extract_source_videos_from_gemini_contents(request.contents)
     resolved_model = _resolve_request_model(model, request, images=images)
+    _validate_source_videos(resolved_model, source_videos)
     system_instruction = _extract_text_from_gemini_content(request.systemInstruction)
     model_config = MODEL_CONFIG.get(resolved_model)
-    media_model = bool(model_config and model_config.get("type") in {"image", "video"})
+    media_model = bool(
+        model_config and model_config.get("type") in {"image", "video", "svg"}
+    )
 
     if media_model:
         prompt = _sanitize_media_prompt(prompt)
@@ -510,7 +874,46 @@ async def _normalize_gemini_request(
         model=resolved_model,
         prompt=prompt,
         images=images,
+        video_media_id=video_media_id,
+        thinking_level=extras.get("thinking_level"),
+        segment_edits=extras.get("segment_edits"),
+        aspect_ratio_override=extras.get("aspect_ratio"),
+        image_count=extras.get("image_count"),
+        separate_image_choices=extras["separate_image_choices"],
+        project_id=extras.get("project_id"),
+        project_name=extras.get("project_name"),
+        source_videos=source_videos or None,
     )
+
+
+def _allow_empty_prompt(normalized: NormalizedGenerationRequest) -> bool:
+    if normalized.model in {"gemini-flow-segments", "gemini-flow-layers"}:
+        return True
+    if normalized.segment_edits and normalized.images:
+        return True
+    return False
+
+
+def _has_disconnect_checker(raw_request: Optional[Request]) -> bool:
+    return raw_request is not None and callable(
+        getattr(raw_request, "is_disconnected", None)
+    )
+
+
+async def _is_request_disconnected(raw_request: Optional[Request]) -> bool:
+    """Only an explicit disconnect should cancel an active generation."""
+    if raw_request is None:
+        return False
+    checker = getattr(raw_request, "is_disconnected", None)
+    if not callable(checker):
+        return False
+    try:
+        res = checker()
+        if inspect.isawaitable(res):
+            res = await res
+        return res is True
+    except Exception:
+        return False
 
 
 async def _collect_non_stream_result(
@@ -519,18 +922,72 @@ async def _collect_non_stream_result(
     images: List[bytes],
     base_url_override: Optional[str] = None,
     video_media_id: Optional[str] = None,
+    thinking_level: Optional[str] = None,
+    segment_edits: Optional[List[Any]] = None,
+    aspect_ratio_override: Optional[str] = None,
+    image_count: Optional[int] = None,
+    project_id_override: Optional[str] = None,
+    project_name_override: Optional[str] = None,
+    source_videos: Optional[List[bytes]] = None,
+    raw_request: Optional[Request] = None,
 ) -> str:
     handler = _ensure_generation_handler()
     result = None
-    async for chunk in handler.handle_generation(
+    extra_kwargs: Dict[str, Any] = {}
+    if source_videos:
+        extra_kwargs["source_videos"] = source_videos
+    if thinking_level is not None:
+        extra_kwargs["thinking_level"] = thinking_level
+    if segment_edits is not None:
+        extra_kwargs["segment_edits"] = segment_edits
+    if aspect_ratio_override is not None:
+        extra_kwargs["aspect_ratio_override"] = aspect_ratio_override
+    if image_count is not None:
+        extra_kwargs["image_count"] = image_count
+    if project_id_override is not None:
+        extra_kwargs["project_id_override"] = project_id_override
+    if project_name_override is not None:
+        extra_kwargs["project_name_override"] = project_name_override
+
+    watch_disconnect = _has_disconnect_checker(raw_request)
+    if watch_disconnect and await _is_request_disconnected(raw_request):
+        raise HTTPException(status_code=499, detail="Client disconnected")
+
+    gen = handler.handle_generation(
         model=model,
         prompt=prompt,
         images=images if images else None,
         stream=False,
         base_url_override=base_url_override,
         video_media_id=video_media_id,
-    ):
-        result = chunk
+        **extra_kwargs,
+    )
+
+    async def _consume():
+        last_chunk = None
+        try:
+            async for chunk in gen:
+                last_chunk = chunk
+        finally:
+            if hasattr(gen, "aclose"):
+                with anyio.CancelScope(shield=True):
+                    await gen.aclose()
+        return last_chunk
+
+    if not watch_disconnect:
+        result = await _consume()
+    else:
+        poll_interval = _get_disconnect_check_interval()
+        consumer = asyncio.create_task(_consume())
+        try:
+            while not consumer.done():
+                done, _ = await asyncio.wait({consumer}, timeout=poll_interval)
+                if not done and await _is_request_disconnected(raw_request):
+                    raise HTTPException(status_code=499, detail="Client disconnected")
+            result = consumer.result()
+        finally:
+            if not consumer.done():
+                await _cancel_and_await_task(consumer)
 
     if result is None:
         raise HTTPException(status_code=500, detail="Generation failed: No response")
@@ -571,6 +1028,31 @@ def _build_gemini_error_payload(status_code: int, message: str) -> Dict[str, Any
     }
 
 
+def _get_deprecated_model_error(model: str) -> Optional[str]:
+    cfg = MODEL_CONFIG.get(model)
+    if cfg and cfg.get("deprecated"):
+        replacement = cfg.get("replacement") or "omni-1.2-flash"
+        return (
+            f"Model '{model}' has been deprecated by Google Flow "
+            f"(DEPRECATED_MODEL_KEY). Use '{replacement}' instead."
+        )
+    return None
+
+
+def _deprecated_model_response(model: str, *, gemini: bool) -> Optional[JSONResponse]:
+    message = _get_deprecated_model_error(model)
+    if not message:
+        return None
+    content = _build_gemini_error_payload(410, message) if gemini else {
+        "error": {
+            "message": message,
+            "type": "invalid_request_error",
+            "code": "model_deprecated",
+        }
+    }
+    return JSONResponse(status_code=410, content=content)
+
+
 def _build_gemini_error_response_from_handler(payload: Dict[str, Any]) -> JSONResponse:
     error = payload.get("error", {})
     status_code = _get_error_status_code(payload)
@@ -579,6 +1061,108 @@ def _build_gemini_error_response_from_handler(payload: Dict[str, Any]) -> JSONRe
         status_code=status_code,
         content=_build_gemini_error_payload(status_code, message),
     )
+
+
+def _build_openai_drain_response(exc: GenerationDrainingError) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": {
+                "message": str(exc),
+                "type": "service_unavailable",
+                "code": "server_draining",
+            }
+        },
+        headers={"Retry-After": str(exc.retry_after_seconds)},
+    )
+
+
+def _build_gemini_drain_response(exc: GenerationDrainingError) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content=_build_gemini_error_payload(503, str(exc)),
+        headers={"Retry-After": str(exc.retry_after_seconds)},
+    )
+
+
+def _drain_guard(rejection_response):
+    def decorate(endpoint):
+        @wraps(endpoint)
+        async def guarded(*args, **kwargs):
+            request_stack = _response_stack.get()
+            async with AsyncExitStack() as local_stack:
+                stack = request_stack if request_stack is not None else local_stack
+                try:
+                    await stack.enter_async_context(drain_manager.track_request())
+                except GenerationDrainingError as exc:
+                    return rejection_response(exc)
+                response = await endpoint(*args, **kwargs)
+                if request_stack is None and isinstance(response, _ClosingStreamingResponse):
+                    response.body_iterator = _TrackedStreamIterator(
+                        response.body_iterator, local_stack.pop_all()
+                    )
+                return response
+
+        return guarded
+
+    return decorate
+
+
+class _TrackedStreamIterator:
+    """Own the request until the stream closes, even before its first chunk."""
+
+    def __init__(self, inner: AsyncGenerator[str, None], stack: AsyncExitStack):
+        self._stack = stack
+        self._inner = inner
+        self._reader: Optional[asyncio.Task] = None
+        self._lock = asyncio.Lock()
+        stack.push_async_callback(inner.aclose)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> str:
+        async with self._lock:
+            self._reader = asyncio.current_task()
+            try:
+                return await self._inner.__anext__()
+            except BaseException:
+                await self._stack.aclose()
+                raise
+            finally:
+                self._reader = None
+
+    async def aclose(self) -> None:
+        # A pending read must unwind before closing the generator or releasing its count.
+        if self._reader is not None and not self._reader.cancelling():
+            self._reader.cancel()
+        async with self._lock:
+            await self._stack.aclose()
+
+
+class _ClosingStreamingResponse(StreamingResponse):
+    async def _send_stream(self, send) -> None:
+        async with aclosing(self.body_iterator):
+            await super().stream_response(send)
+
+    async def stream_response(self, send) -> None:
+        # ASGI 2.3 disconnects repeatedly cancel awaits inside Starlette's task
+        # group. Forward cancellation once and join the stream in its own context.
+        stream = asyncio.create_task(self._send_stream(send))
+        try:
+            await asyncio.shield(stream)
+        except asyncio.CancelledError:
+            stream.cancel()
+            with anyio.CancelScope(shield=True):
+                await stream
+            raise
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # A disconnect can preempt the stream before its first instruction.
+            await self.body_iterator.aclose()
 
 
 def _extract_openai_message_content(payload: Dict[str, Any]) -> str:
@@ -685,21 +1269,48 @@ async def _build_gemini_parts_from_output(output: str) -> List[Dict[str, Any]]:
     return [{"text": output}]
 
 
+def _expand_image_choices(
+    payload: Dict[str, Any], normalized: NormalizedGenerationRequest
+) -> None:
+    """Keep native multi-image parts grouped unless independent candidates were requested."""
+    if not normalized.separate_image_choices or (
+        MODEL_CONFIG.get(normalized.model, {}).get("type") != "image"
+    ):
+        return
+    choices = payload.get("choices", [])
+    if len(choices) != 1 or choices[0].get("finish_reason") != "stop":
+        return
+    choice = choices[0]
+    key = "delta" if "delta" in choice else "message"
+    message = choice[key]
+    images = message["content"].split("\n\n")
+    if len(images) > 1 and all(MARKDOWN_IMAGE_RE.fullmatch(image) for image in images):
+        payload["choices"] = [
+            {**choice, "index": index, key: {"role": "assistant", "content": image}}
+            for index, image in enumerate(images)
+        ]
+
+
 async def _build_gemini_success_payload(
     payload: Dict[str, Any],
     response_model: str,
 ) -> Dict[str, Any]:
-    output = _extract_openai_message_content(payload)
+    choices = payload.get("choices") or [
+        {"message": {"content": payload.get("result", "")}}
+    ]
     return {
         "candidates": [
             {
                 "content": {
                     "role": "model",
-                    "parts": await _build_gemini_parts_from_output(output),
+                    "parts": await _build_gemini_parts_from_output(
+                        choice["message"]["content"]
+                    ),
                 },
                 "finishReason": "STOP",
-                "index": 0,
+                "index": choice.get("index", index),
             }
+            for index, choice in enumerate(choices)
         ],
         "modelVersion": response_model,
     }
@@ -720,148 +1331,215 @@ async def _convert_openai_stream_chunk_to_gemini_event(
     payload: Dict[str, Any],
     response_model: str,
 ) -> Optional[str]:
-    choices = payload.get("choices", [])
-    if not choices:
+    candidates = []
+    for index, choice in enumerate(payload.get("choices", [])):
+        delta = choice.get("delta", {})
+        text = delta.get("reasoning_content") or delta.get("content") or ""
+        finish_reason = _normalize_finish_reason(choice.get("finish_reason"))
+        candidate: Dict[str, Any] = {"index": choice.get("index", index)}
+        if text:
+            candidate["content"] = {
+                "role": "model",
+                "parts": await _build_gemini_parts_from_output(text),
+            }
+        if finish_reason:
+            candidate["finishReason"] = finish_reason
+        if text or finish_reason:
+            candidates.append(candidate)
+
+    if not candidates:
         return None
-
-    choice = choices[0]
-    delta = choice.get("delta", {})
-    text = delta.get("reasoning_content") or delta.get("content") or ""
-    finish_reason = _normalize_finish_reason(choice.get("finish_reason"))
-
-    candidate: Dict[str, Any] = {"index": choice.get("index", 0)}
-    if text:
-        candidate["content"] = {
-            "role": "model",
-            "parts": await _build_gemini_parts_from_output(text),
-        }
-    if finish_reason:
-        candidate["finishReason"] = finish_reason
-
-    if len(candidate) == 1:
-        return None
-
-    chunk = {
-        "candidates": [candidate],
-        "modelVersion": response_model,
-    }
+    chunk = {"candidates": candidates, "modelVersion": response_model}
     return f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
 
 
-async def _iterate_openai_stream(
+async def _iter_with_keepalive(
+    gen,
+    raw_request: Optional[Request] = None,
+    keepalive_interval: Optional[float] = None,
+    disconnect_check_interval: Optional[float] = None,
+    disconnect_state: Optional[Dict[str, bool]] = None,
+):
+    """Iterate an async generator while emitting SSE keepalives and respecting client disconnects."""
+    interval = keepalive_interval or _positive_interval(15.0, "FLOW2API_SSE_KEEPALIVE_SECONDS")
+    check_interval = disconnect_check_interval or _get_disconnect_check_interval()
+    watch_disconnect = _has_disconnect_checker(raw_request)
+    loop = asyncio.get_running_loop()
+    next_item = loop.create_future()
+    advance = asyncio.Event()
+
+    # Keep generation and close in the same task. Wait for the client to take
+    # each item before requesting the next one, including the terminal event.
+    async def _produce():
+        try:
+            async for item in gen:
+                next_item.set_result(item)
+                await advance.wait()
+                advance.clear()
+        finally:
+            if hasattr(gen, "aclose"):
+                await gen.aclose()
+
+    producer = None
+    try:
+        while True:
+            if watch_disconnect and await _is_request_disconnected(raw_request):
+                if disconnect_state is not None:
+                    disconnect_state["disconnected"] = True
+                return
+            if producer is None:
+                producer = asyncio.create_task(_produce())
+                next_keepalive_at = loop.time() + interval
+            elif next_item is None:
+                next_item = loop.create_future()
+                advance.set()
+                next_keepalive_at = loop.time() + interval
+
+            remaining = max(0.0, next_keepalive_at - loop.time())
+            timeout = min(remaining, check_interval) if watch_disconnect else remaining
+            done, _ = await asyncio.wait(
+                {producer, next_item}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+            if producer in done:
+                producer.result()
+                return
+            if next_item in done:
+                yield False, next_item.result()
+                next_item = None
+            elif loop.time() >= next_keepalive_at:
+                yield True, ": keepalive\n\n"
+                next_keepalive_at = loop.time() + interval
+    finally:
+        if producer is not None:
+            await _cancel_and_await_task(producer)
+
+
+def _open_generation_stream(
     normalized: NormalizedGenerationRequest,
     base_url_override: Optional[str] = None,
 ):
     handler = _ensure_generation_handler()
-    async for chunk in handler.handle_generation(
+    extra_kwargs: Dict[str, Any] = {}
+    if normalized.source_videos:
+        extra_kwargs["source_videos"] = normalized.source_videos
+    if normalized.thinking_level is not None:
+        extra_kwargs["thinking_level"] = normalized.thinking_level
+    if normalized.segment_edits is not None:
+        extra_kwargs["segment_edits"] = normalized.segment_edits
+    if normalized.aspect_ratio_override is not None:
+        extra_kwargs["aspect_ratio_override"] = normalized.aspect_ratio_override
+    if normalized.image_count is not None:
+        extra_kwargs["image_count"] = normalized.image_count
+    if normalized.project_id is not None:
+        extra_kwargs["project_id_override"] = normalized.project_id
+    if normalized.project_name is not None:
+        extra_kwargs["project_name_override"] = normalized.project_name
+
+    return handler.handle_generation(
         model=normalized.model,
         prompt=normalized.prompt,
         images=normalized.images if normalized.images else None,
         stream=True,
         base_url_override=base_url_override,
         video_media_id=normalized.video_media_id,
+        **extra_kwargs,
+    )
+
+
+def _parse_stream_payload(chunk: str, normalized: NormalizedGenerationRequest):
+    payload = _parse_handler_result(chunk.removeprefix("data: ").strip())
+    _expand_image_choices(payload, normalized)
+    return payload
+
+
+async def _iterate_openai_stream(
+    normalized: NormalizedGenerationRequest,
+    base_url_override: Optional[str] = None,
+    raw_request: Optional[Request] = None,
+):
+    gen = _open_generation_stream(normalized, base_url_override)
+    disconnect_state = {"disconnected": False}
+    async with aclosing(
+        _iter_with_keepalive(
+            gen, raw_request=raw_request, disconnect_state=disconnect_state
+        )
+    ) as keepalive_stream:
+        async for is_keepalive, chunk in keepalive_stream:
+            if is_keepalive:
+                yield chunk
+                continue
+            if chunk.startswith("data: ") and not normalized.separate_image_choices:
+                yield chunk
+                continue
+            payload = _parse_stream_payload(chunk, normalized)
+            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    if not disconnect_state["disconnected"] and not await _is_request_disconnected(
+        raw_request
     ):
-        if chunk.startswith("data: "):
-            yield chunk
-            continue
-
-        payload = _parse_handler_result(chunk)
-        yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-
-    yield "data: [DONE]\n\n"
+        yield "data: [DONE]\n\n"
 
 
 async def _iterate_gemini_stream(
     normalized: NormalizedGenerationRequest,
     response_model: str,
     base_url_override: Optional[str] = None,
+    raw_request: Optional[Request] = None,
 ):
-    handler = _ensure_generation_handler()
-    async for chunk in handler.handle_generation(
-        model=normalized.model,
-        prompt=normalized.prompt,
-        images=normalized.images if normalized.images else None,
-        stream=True,
-        base_url_override=base_url_override,
-        video_media_id=normalized.video_media_id,
-    ):
-        if chunk.startswith("data: "):
-            payload_text = chunk[6:].strip()
-            if payload_text == "[DONE]":
-                continue
-            payload = _parse_handler_result(payload_text)
-            if "error" in payload:
-                yield (
-                    f"data: {json.dumps(_build_gemini_error_payload(_get_error_status_code(payload), payload['error'].get('message', 'Generation failed')), ensure_ascii=False)}\n\n"
+    async def _events():
+        gen = _open_generation_stream(normalized, base_url_override)
+        async with aclosing(gen):
+            async for chunk in gen:
+                if chunk.startswith("data: ") and chunk[6:].strip() == "[DONE]":
+                    continue
+                payload = _parse_stream_payload(chunk, normalized)
+                if "error" in payload:
+                    error = _build_gemini_error_payload(
+                        _get_error_status_code(payload),
+                        payload["error"].get("message", "Generation failed"),
+                    )
+                    yield f"data: {json.dumps(error, ensure_ascii=False)}\n\n"
+                    return
+
+                event = await _convert_openai_stream_chunk_to_gemini_event(
+                    payload, response_model
                 )
-                return
+                if event:
+                    yield event
 
-            event = await _convert_openai_stream_chunk_to_gemini_event(
-                payload,
-                response_model,
-            )
-            if event:
-                yield event
-            continue
-
-        payload = _parse_handler_result(chunk)
-        if "error" in payload:
-            yield (
-                f"data: {json.dumps(_build_gemini_error_payload(_get_error_status_code(payload), payload['error'].get('message', 'Generation failed')), ensure_ascii=False)}\n\n"
-            )
-            return
-
-        event = await _convert_openai_stream_chunk_to_gemini_event(
-            payload,
-            response_model,
-        )
-        if event:
+    # Materializing Gemini image parts may require downloads. Include that
+    # work in the heartbeat and disconnect window, not just generation.
+    async with aclosing(_iter_with_keepalive(_events(), raw_request=raw_request)) as stream:
+        async for _, event in stream:
             yield event
 
 
 @router.get("/v1/models")
 async def list_models(api_key: str = Depends(verify_api_key_flexible)):
     """List available models."""
-    models = [
-        {
-            "id": model["id"],
-            "object": "model",
-            "owned_by": "flow2api",
-            "description": model["description"],
-        }
-        for model in _get_openai_model_catalog()
-    ]
-
-    return {"object": "list", "data": models}
+    return Response(
+        content=_ensure_model_catalog_cache()["openai_bytes"],
+        media_type="application/json",
+    )
 
 
 @router.get("/v1/models/aliases")
 async def list_model_aliases(api_key: str = Depends(verify_api_key_flexible)):
     """List simplified model aliases for generationConfig-based resolution."""
-    alias_models = [
-        {
-            "id": alias_id,
-            "object": "model",
-            "owned_by": "flow2api",
-            "description": description,
-            "is_alias": True,
-        }
-        for alias_id, description in get_base_model_aliases().items()
-    ]
-    return {"object": "list", "data": alias_models}
+    return Response(
+        content=_ensure_model_catalog_cache()["aliases_bytes"],
+        media_type="application/json",
+    )
 
 
 @router.get("/v1beta/models")
 @router.get("/models")
 async def list_gemini_models(api_key: str = Depends(verify_api_key_flexible)):
     """List available models using Gemini-compatible response shape."""
-    catalog = _get_gemini_model_catalog()
-    return {
-        "models": [
-            _build_gemini_model_resource(model_id, description)
-            for model_id, description in catalog.items()
-        ]
-    }
+    return Response(
+        content=_ensure_model_catalog_cache()["gemini_bytes"],
+        media_type="application/json",
+    )
 
 
 @router.get("/v1beta/models/{model}")
@@ -871,15 +1549,26 @@ async def get_gemini_model(model: str, api_key: str = Depends(verify_api_key_fle
     catalog = _get_gemini_model_catalog()
     description = catalog.get(model)
     if not description:
-        return JSONResponse(
-            status_code=404,
-            content=_build_gemini_error_payload(404, f"Model not found: {model}"),
-        )
+        deprecated_msg = _get_deprecated_model_error(model)
+        if deprecated_msg:
+            return JSONResponse(
+                status_code=410,
+                content=_build_gemini_error_payload(410, deprecated_msg),
+            )
+        legacy_cfg = MODEL_CONFIG.get(model)
+        if legacy_cfg:
+            description = _build_model_description(legacy_cfg)
+        else:
+            return JSONResponse(
+                status_code=404,
+                content=_build_gemini_error_payload(404, f"Model not found: {model}"),
+            )
 
     return _build_gemini_model_resource(model, description)
 
 
 @router.post("/v1/chat/completions")
+@_drain_guard(_build_openai_drain_response)
 async def create_chat_completion(
     request: ChatCompletionRequest,
     raw_request: Request,
@@ -887,15 +1576,24 @@ async def create_chat_completion(
 ):
     """OpenAI-compatible unified generation endpoint."""
     try:
+        deprecated = _deprecated_model_response(request.model, gemini=False)
+        if deprecated:
+            return deprecated
         normalized = await _normalize_openai_request(request)
-        if not normalized.prompt:
+        if normalized.model != request.model:
+            deprecated = _deprecated_model_response(normalized.model, gemini=False)
+            if deprecated:
+                return deprecated
+        if not normalized.prompt and not _allow_empty_prompt(normalized):
             raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
         request_base_url = _get_request_base_url(raw_request)
 
         if request.stream:
-            return StreamingResponse(
-                _iterate_openai_stream(normalized, request_base_url),
+            return _ClosingStreamingResponse(
+                _iterate_openai_stream(
+                    normalized, request_base_url, raw_request=raw_request
+                ),
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",
@@ -911,8 +1609,17 @@ async def create_chat_completion(
                 normalized.images,
                 base_url_override=request_base_url,
                 video_media_id=normalized.video_media_id,
+                source_videos=normalized.source_videos,
+                thinking_level=normalized.thinking_level,
+                segment_edits=normalized.segment_edits,
+                aspect_ratio_override=normalized.aspect_ratio_override,
+                image_count=normalized.image_count,
+                project_id_override=normalized.project_id,
+                project_name_override=normalized.project_name,
+                raw_request=raw_request,
             )
         )
+        _expand_image_choices(payload, normalized)
         return _build_openai_json_response(payload)
 
     except HTTPException:
@@ -923,6 +1630,7 @@ async def create_chat_completion(
 
 @router.post("/v1beta/models/{model}:generateContent")
 @router.post("/models/{model}:generateContent")
+@_drain_guard(_build_gemini_drain_response)
 async def generate_content(
     model: str,
     request: GeminiGenerateContentRequest,
@@ -931,8 +1639,15 @@ async def generate_content(
 ):
     """Gemini official generateContent endpoint."""
     try:
+        deprecated = _deprecated_model_response(model, gemini=True)
+        if deprecated:
+            return deprecated
         normalized = await _normalize_gemini_request(model, request)
-        if not normalized.prompt:
+        if normalized.model != model:
+            deprecated = _deprecated_model_response(normalized.model, gemini=True)
+            if deprecated:
+                return deprecated
+        if not normalized.prompt and not _allow_empty_prompt(normalized):
             raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
         request_base_url = _get_request_base_url(raw_request)
@@ -945,12 +1660,21 @@ async def generate_content(
                     normalized.images,
                     base_url_override=request_base_url,
                     video_media_id=normalized.video_media_id,
+                    source_videos=normalized.source_videos,
+                    thinking_level=normalized.thinking_level,
+                    segment_edits=normalized.segment_edits,
+                    aspect_ratio_override=normalized.aspect_ratio_override,
+                    image_count=normalized.image_count,
+                    project_id_override=normalized.project_id,
+                    project_name_override=normalized.project_name,
+                    raw_request=raw_request,
                 )
             )
         )
         if "error" in payload:
             return _build_gemini_error_response_from_handler(payload)
 
+        _expand_image_choices(payload, normalized)
         return JSONResponse(
             content=await _build_gemini_success_payload(payload, normalized.model)
         )
@@ -969,6 +1693,7 @@ async def generate_content(
 
 @router.post("/v1beta/models/{model}:streamGenerateContent")
 @router.post("/models/{model}:streamGenerateContent")
+@_drain_guard(_build_gemini_drain_response)
 async def stream_generate_content(
     model: str,
     request: GeminiGenerateContentRequest,
@@ -978,14 +1703,23 @@ async def stream_generate_content(
 ):
     """Gemini official streamGenerateContent endpoint."""
     try:
+        deprecated = _deprecated_model_response(model, gemini=True)
+        if deprecated:
+            return deprecated
         normalized = await _normalize_gemini_request(model, request)
-        if not normalized.prompt:
+        if normalized.model != model:
+            deprecated = _deprecated_model_response(normalized.model, gemini=True)
+            if deprecated:
+                return deprecated
+        if not normalized.prompt and not _allow_empty_prompt(normalized):
             raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
         request_base_url = _get_request_base_url(raw_request)
 
-        return StreamingResponse(
-            _iterate_gemini_stream(normalized, normalized.model, request_base_url),
+        return _ClosingStreamingResponse(
+            _iterate_gemini_stream(
+                normalized, normalized.model, request_base_url, raw_request=raw_request
+            ),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -1003,6 +1737,597 @@ async def stream_generate_content(
             status_code=500,
             content=_build_gemini_error_payload(500, str(exc)),
         )
+
+
+class FlowMediaToolRequest(BaseModel):
+    mediaId: Optional[str] = None
+    image: Optional[str] = None
+    prompt: Optional[str] = None
+    aspectRatio: Optional[str] = None
+    include_crops: bool = False
+    download_local: bool = False
+
+
+class FlowSvgGenerateRequest(BaseModel):
+    prompt: str
+    aspectRatio: Optional[str] = None
+    mediaId: Optional[str] = None
+    image: Optional[str] = None
+    referenceMediaIds: Optional[List[str]] = None
+    embed: bool = False
+    download_local: bool = False
+
+
+class FlowUpsampleRequest(BaseModel):
+    mediaId: Optional[str] = None
+    image: Optional[str] = None
+    resolution: str = "2k"
+    aspectRatio: Optional[str] = None
+
+
+class FlowCropRequest(BaseModel):
+    mediaId: Optional[str] = None
+    image: Optional[str] = None
+    top: float = 0.0
+    left: float = 0.0
+    bottom: float = 1.0
+    right: float = 1.0
+    aspectRatio: Optional[str] = None
+
+
+async def _load_flow_tool_image_bytes(image_str: str) -> bytes:
+    cleaned = str(image_str or "").strip()
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="image cannot be empty")
+    if (
+        cleaned.startswith("data:")
+        or cleaned.startswith("http://")
+        or cleaned.startswith("https://")
+        or "/tmp/" in cleaned
+    ):
+        return await _load_image_bytes_from_uri(cleaned)
+    try:
+        return base64.b64decode(cleaned)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid image payload: {exc}") from exc
+
+
+def _normalize_tool_aspect_ratio(aspect_ratio: Optional[str]) -> Optional[str]:
+    if not aspect_ratio:
+        return None
+    raw = str(aspect_ratio).strip()
+    return ASPECT_RATIO_MAP.get(raw) or ASPECT_RATIO_MAP.get(raw.lower()) or raw
+
+
+async def _prepare_flow_image_tool_context(
+    *,
+    model_for_tier: Optional[str] = None,
+    media_id: Optional[str] = None,
+    image: Optional[str] = None,
+    image_bytes: Optional[bytes] = None,
+    aspect_ratio: Optional[str] = None,
+    require_media: bool = False,
+    defer_project_selection: bool = False,
+    enforce_model_quota: bool = False,
+):
+    handler = _ensure_generation_handler()
+    required_token_id = None
+    origin_project_id = None
+    resolved_media_id = (media_id or "").strip() or None
+    if resolved_media_id and hasattr(handler.flow_client, "lookup_media_origin"):
+        try:
+            origin = await handler.flow_client.lookup_media_origin(resolved_media_id)
+        except Exception as exc:
+            debug_logger.log_warning(f"[FLOW_TOOL] Media origin lookup failed: {type(exc).__name__}")
+            raise HTTPException(status_code=503, detail="无法查询图片来源") from exc
+        if origin:
+            required_token_id = origin["token_id"]
+            origin_project_id = origin["project_id"]
+            try:
+                project = await handler.token_manager.find_generation_project(
+                    origin_project_id, None
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail="图片来源项目不可用") from exc
+            if not project or project.token_id != required_token_id:
+                raise HTTPException(status_code=409, detail="图片来源与项目归属不匹配")
+
+    token = await handler.load_balancer.select_token(
+        for_image_generation=True,
+        model=model_for_tier,
+        reserve=False,
+        enforce_concurrency_filter=False,
+        track_pending=False,
+        required_token_id=required_token_id,
+        skip_quota_exhausted=enforce_model_quota,
+    )
+    if required_token_id is not None and (not token or token.id != required_token_id):
+        raise HTTPException(status_code=503, detail="图片来源账号不可用")
+    if not token:
+        reason = None
+        if hasattr(handler.load_balancer, "get_unavailable_reason"):
+            reason = await handler.load_balancer.get_unavailable_reason(
+                for_image_generation=True,
+                model=model_for_tier,
+            )
+        raise HTTPException(status_code=503, detail=reason or "No available Flow token")
+
+    token = await handler.token_manager.ensure_valid_token(token)
+    if not token:
+        raise HTTPException(status_code=503, detail="Failed to validate Flow token")
+
+    def check_tool_quota():
+        if enforce_model_quota and handler.load_balancer.is_token_quota_exhausted(
+            token.id, "image", model=model_for_tier
+        ):
+            raise HTTPException(status_code=503, detail="当前模型配额已用尽，请稍后重试")
+
+    project_id = origin_project_id
+    if not project_id and not defer_project_selection:
+        project_id = await handler.token_manager.ensure_project_exists(token.id)
+    if not resolved_media_id and image:
+        if image_bytes is None:
+            image_bytes = await _load_flow_tool_image_bytes(image)
+        upload_aspect = _normalize_tool_aspect_ratio(aspect_ratio) or "IMAGE_ASPECT_RATIO_LANDSCAPE"
+        check_tool_quota()
+        try:
+            resolved_media_id = await handler.flow_client.upload_image(
+                token.at,
+                image_bytes,
+                upload_aspect,
+                project_id=project_id,
+                token_id=token.id,
+                google_cookies=getattr(token, "google_cookies", None),
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            _raise_flow_image_tool_error(exc)
+    if require_media and not resolved_media_id:
+        raise HTTPException(
+            status_code=400, detail="Either mediaId or image must be provided"
+        )
+    check_tool_quota()
+    return handler, token, project_id, resolved_media_id
+
+
+FLOW_RPC_INVALID_ARGUMENT_CODE_RE = re.compile(
+    r"\bcode=(?:\[\s*3(?=\s*(?:[,\]\)]|$))|3\b(?!\.\d))",
+    re.IGNORECASE,
+)
+FLOW_RPC_PERMISSION_DENIED_CODE_RE = re.compile(
+    r"\bcode=(?:\[\s*7(?=\s*(?:[,\]\)]|$))|7\b(?!\.\d))",
+    re.IGNORECASE,
+)
+
+
+def _raise_flow_image_tool_error(exc: Exception) -> None:
+    """Translate structured Google Flow RPC rejections into clean HTTP responses."""
+    msg = str(exc) or exc.__class__.__name__
+    upper = msg.upper()
+    if "FLOW_SDK_REQUIRED" in upper:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Google Flow rejected this RPC with FLOW_SDK_REQUIRED "
+                "(account/project is not entitled to the Flow SVG SDK endpoint)."
+            ),
+        ) from exc
+    if "MODEL_REQUIREMENT_MISMATCH" in upper:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Google Flow rejected this upsample request with MODEL_REQUIREMENT_MISMATCH "
+                "(SPrCad upsampling requires a Flow-generated mediaId compatible with the requested resolution)."
+            ),
+        ) from exc
+    if "INVALID_ARGUMENT" in upper or FLOW_RPC_INVALID_ARGUMENT_CODE_RE.search(msg):
+        raise HTTPException(status_code=400, detail=msg) from exc
+    if "PERMISSION_DENIED" in upper or FLOW_RPC_PERMISSION_DENIED_CODE_RE.search(msg):
+        raise HTTPException(status_code=403, detail=msg) from exc
+    raise HTTPException(status_code=502, detail=msg) from exc
+
+
+@asynccontextmanager
+async def _flow_image_tool_request(request: FlowMediaToolRequest, *, layers: bool):
+    """Prepare one account and log a single outcome for the complete request."""
+    handler = _ensure_generation_handler()
+    started = time.monotonic()
+    token = None
+    status = 500
+    summary = {}
+    try:
+        source = None
+        if not layers and not (request.mediaId or "").strip() and request.image:
+            source = await _load_flow_tool_image_bytes(request.image)
+        _, token, project, media_id = await _prepare_flow_image_tool_context(
+            model_for_tier="gemini-flow-layers" if layers else "gemini-flow-segments",
+            enforce_model_quota=True,
+            media_id=request.mediaId,
+            image=request.image,
+            image_bytes=source,
+            aspect_ratio=request.aspectRatio,
+            require_media=True,
+        )
+        yield handler, token, project, media_id, source, summary
+        status = 200
+    except HTTPException as exc:
+        status = exc.status_code
+        summary["error"] = "flow_request_failed"
+        raise
+    except LayerDownloadError as exc:
+        status = 502
+        summary["error"] = "layer_download_failed"
+        raise HTTPException(status, "Failed to download image layers") from exc
+    except ImageDecodeError as exc:
+        status = 502 if layers or not source else 400
+        summary["error"] = "image_decode_failed"
+        raise HTTPException(status, "Unable to decode image data") from exc
+    except OSError as exc:
+        summary["error"] = "image_write_failed"
+        raise HTTPException(500, "Failed to write image files to local storage") from exc
+    finally:
+        await handler._log_request(
+            token_id=token.id if token else None,
+            operation="flow_decompose_layers" if layers else "flow_segments",
+            request_data={
+                "has_media_id": bool(request.mediaId),
+                "has_image": bool(request.image),
+                "download_local": request.download_local,
+                "include_crops": request.include_crops,
+            },
+            response_data=summary,
+            status_code=status,
+            duration=time.monotonic() - started,
+        )
+
+
+@router.post("/v1/flow/images/segments")
+@_drain_guard(_build_openai_drain_response)
+async def flow_segment_image(
+    request: FlowMediaToolRequest,
+    http_request: Request,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Run Flow segmentation and optionally crop the source image."""
+    async with _flow_image_tool_request(request, layers=False) as context:
+        handler, token, project, media_id, source, summary = context
+        try:
+            result = await handler.flow_client.segment_image(
+                token.at,
+                project,
+                media_id,
+                token_id=token.id,
+                google_cookies=token.google_cookies,
+            )
+            if request.include_crops and source is None and result["segments"]:
+                media = await handler.flow_client.get_media(
+                    token.at,
+                    media_id,
+                    project_id=project,
+                    token_id=token.id,
+                    google_cookies=token.google_cookies,
+                )
+                url = handler.flow_client._extract_resolved_image_url(media)
+                source = await retrieve_image_data(url) if url else None
+                if not source:
+                    raise HTTPException(502, "Failed to download the source image for cropping")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            _raise_flow_image_tool_error(exc)
+
+        summary["segment_count"] = len(result["segments"])
+        if source:
+            await enrich_segments_result(
+                result,
+                image_bytes=source,
+                include_crops=request.include_crops,
+                cache_dir=handler.file_cache.cache_dir,
+                base_url=handler._get_base_url(
+                    {"base_url": _get_request_base_url(http_request)}
+                ),
+            )
+        return {"mediaId": media_id, **result}
+
+
+@router.post("/v1/flow/images/decompose-layers")
+@_drain_guard(_build_openai_drain_response)
+async def flow_decompose_image_layers(
+    request: FlowMediaToolRequest,
+    http_request: Request,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Decompose the image once, then optionally package the returned layers."""
+    async with _flow_image_tool_request(request, layers=True) as context:
+        handler, token, project, media_id, _, summary = context
+        try:
+            result = await handler.flow_client.decompose_image_layers(
+                token.at,
+                project,
+                media_id,
+                prompt=request.prompt,
+                token_id=token.id,
+                google_cookies=token.google_cookies,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            _raise_flow_image_tool_error(exc)
+
+        summary["layer_count"] = len(result["layers"])
+        if request.download_local:
+            await download_and_package_layers(
+                result,
+                media_id=media_id,
+                downloader=retrieve_image_data,
+                cache_dir=handler.file_cache.cache_dir,
+                base_url=handler._get_base_url(
+                    {"base_url": _get_request_base_url(http_request)}
+                ),
+            )
+            summary["downloaded_count"] = result["manifest"]["downloaded_count"]
+        return {"mediaId": media_id, **result}
+
+
+@router.post("/v1/flow/images/svg")
+@_drain_guard(_build_openai_drain_response)
+async def flow_generate_svg(
+    request: FlowSvgGenerateRequest,
+    http_request: Request,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Run Flow NY6MHc layered SVG generation."""
+    if not str(request.prompt or "").strip():
+        raise HTTPException(status_code=400, detail="Prompt cannot be empty")
+    handler, token, project_id, source_media_id = await _prepare_flow_image_tool_context(
+        model_for_tier="gemini-flow-svg",
+        enforce_model_quota=True,
+        media_id=request.mediaId,
+        image=request.image,
+        aspect_ratio=request.aspectRatio,
+        require_media=False,
+    )
+    try:
+        result = await handler.flow_client.generate_svg_layers(
+            token.at,
+            project_id,
+            request.prompt,
+            aspect_ratio=_normalize_tool_aspect_ratio(request.aspectRatio),
+            source_media_id=source_media_id,
+            reference_media_ids=request.referenceMediaIds,
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+        if request.embed or request.download_local:
+            from ..services.svg_export import postprocess_svg_result
+
+            async def resolve_layer_url(media_id: str) -> str:
+                media = await handler.flow_client.get_media(
+                    token.at,
+                    media_id,
+                    google_cookies=getattr(token, "google_cookies", None),
+                    token_id=token.id,
+                    project_id=project_id,
+                )
+                image = (media.get("image") or {}).get("generatedImage") or {}
+                return str(image.get("fifeUrl") or "").strip()
+
+            cache_dir = handler.file_cache.cache_dir if request.download_local else None
+            base_url = (
+                handler._get_base_url({"base_url": _get_request_base_url(http_request)})
+                if request.download_local
+                else ""
+            )
+            result = await postprocess_svg_result(
+                result,
+                embed=request.embed,
+                download_local=request.download_local,
+                downloader=retrieve_image_data,
+                resolve_url=resolve_layer_url,
+                cache_dir=cache_dir,
+                base_url=base_url,
+            )
+        return result
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_flow_image_tool_error(exc)
+
+
+@router.get("/v1/flow/images/svg/{media_id}")
+async def flow_get_svg(
+    media_id: str,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Retrieve a Flow layered SVG via IeYTke."""
+    handler, token, project_id, _ = await _prepare_flow_image_tool_context(
+        model_for_tier="gemini-flow-svg",
+        media_id=media_id,
+        require_media=True,
+        defer_project_selection=True,
+    )
+    if not project_id and drain_manager.is_draining():
+        # Pool selection normally creates missing projects and rotates the
+        # account's current project. During drain only read existing projects.
+        projects = await handler.token_manager.list_token_projects(token_id=token.id)
+        if projects:
+            current = next((p for p in projects if p.get("is_current")), projects[0])
+            project_id = current["project_id"]
+    if not project_id:
+        return await _get_svg_with_project_pool(handler, token, media_id)
+    return await _get_svg_layers(handler, token, project_id, media_id)
+
+
+@_drain_guard(_build_openai_drain_response)
+async def _get_svg_with_project_pool(handler, token, media_id):
+    project_id = await handler.token_manager.ensure_project_exists(token.id)
+    return await _get_svg_layers(handler, token, project_id, media_id)
+
+
+async def _get_svg_layers(handler, token, project_id, media_id):
+    try:
+        return await handler.flow_client.get_svg_layers(
+            token.at,
+            project_id,
+            media_id,
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_flow_image_tool_error(exc)
+
+
+@router.post("/v1/flow/images/crop")
+@_drain_guard(_build_openai_drain_response)
+async def flow_crop_image(
+    request: FlowCropRequest,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Crop a Flow image using normalized bounds [top, left, bottom, right] in [0, 1] via sAVZzc."""
+    if not (
+        0.0 <= float(request.top) < float(request.bottom) <= 1.0
+        and 0.0 <= float(request.left) < float(request.right) <= 1.0
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid crop bounds: require 0 <= top < bottom <= 1 and 0 <= left < right <= 1",
+        )
+    handler, token, project_id, resolved_media_id = await _prepare_flow_image_tool_context(
+        model_for_tier="gemini-flow-segments",
+        media_id=request.mediaId,
+        image=request.image,
+        aspect_ratio=request.aspectRatio,
+        require_media=True,
+    )
+    try:
+        return await handler.flow_client.crop_image(
+            token.at,
+            project_id,
+            resolved_media_id,
+            request.top,
+            request.left,
+            request.bottom,
+            request.right,
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_flow_image_tool_error(exc)
+
+
+@router.post("/v1/flow/images/upsample")
+@_drain_guard(_build_openai_drain_response)
+async def flow_upsample_image(
+    request: FlowUpsampleRequest,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Upsample a Flow image to 2K (SPrCad), 4K (SPrCad), or 8K (LcEY2c)."""
+    res_lower = str(request.resolution or "2k").strip().lower()
+    if "8k" in res_lower or res_lower == "e":
+        target_res = "UPSAMPLE_IMAGE_RESOLUTION_E"
+        tier_model = "gemini-3.1-flash-image-landscape-8k"
+    elif "4k" in res_lower:
+        target_res = "UPSAMPLE_IMAGE_RESOLUTION_4K"
+        tier_model = "gemini-3.1-flash-image-landscape-4k"
+    else:
+        target_res = "UPSAMPLE_IMAGE_RESOLUTION_2K"
+        tier_model = "gemini-3.1-flash-image-landscape-2k"
+
+    handler, token, project_id, resolved_media_id = await _prepare_flow_image_tool_context(
+        model_for_tier=tier_model,
+        media_id=request.mediaId,
+        image=request.image,
+        aspect_ratio=request.aspectRatio,
+        require_media=True,
+    )
+    try:
+        upscaled = await handler.flow_client.upsample_image(
+            token.at,
+            project_id,
+            resolved_media_id,
+            target_resolution=target_res,
+            user_paygate_tier=getattr(token, "user_paygate_tier", None) or "PAYGATE_TIER_NOT_PAID",
+            token_id=token.id,
+            google_cookies=getattr(token, "google_cookies", None),
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_flow_image_tool_error(exc)
+    return {
+        "mediaId": resolved_media_id,
+        "resolution": target_res,
+        "result": upscaled,
+    }
+
+
+class FlowProjectCreateRequest(BaseModel):
+    name: str
+    token_id: Optional[int] = None
+    reuse_if_exists: bool = True
+
+
+@router.get("/v1/flow/projects")
+async def list_flow_projects(
+    token_id: Optional[int] = Query(None),
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """List Flow projects available for generation."""
+    handler = _ensure_generation_handler()
+    projects = await handler.token_manager.list_token_projects(token_id=token_id)
+    return {"count": len(projects), "projects": projects}
+
+
+@router.post("/v1/flow/projects")
+@_drain_guard(_build_openai_drain_response)
+async def create_flow_project(
+    request: FlowProjectCreateRequest,
+    api_key: str = Depends(verify_api_key_flexible),
+):
+    """Create a named Flow project (or reuse an existing one with the same name)."""
+    name = str(request.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Project name cannot be empty")
+    handler = _ensure_generation_handler()
+    token_id = request.token_id
+    if token_id is None:
+        existing = None
+        if request.reuse_if_exists:
+            try:
+                existing = await handler.token_manager.find_generation_project(None, name)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        token = await handler.load_balancer.select_token(
+            for_image_generation=True,
+            required_token_id=existing.token_id if existing else None,
+        )
+        if not token:
+            raise HTTPException(status_code=503, detail="No active Flow tokens available")
+        token_id = token.id
+    else:
+        token = await handler.token_manager.get_token(token_id)
+        if token is None:
+            raise HTTPException(status_code=404, detail="Flow account not found")
+        if not token.is_active:
+            raise HTTPException(status_code=409, detail="Flow account is inactive")
+    project_id, project_name, created = await handler.token_manager.resolve_or_create_project(
+        token_id,
+        project_name=name,
+        reuse_if_exists=request.reuse_if_exists,
+    )
+    return {
+        "project_id": project_id,
+        "project_name": project_name,
+        "token_id": token_id,
+        "created": created,
+    }
 
 
 @router.websocket("/captcha_ws")

@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 from urllib.parse import unquote, urlparse
 
 DEFAULT_COOKIE_URL = "https://flow.google.com/"
@@ -39,6 +39,22 @@ GOOGLE_ACCOUNT_COOKIE_NAMES = frozenset(
         "SAPISID",
         "__Secure-1PSID",
         "__Secure-3PSID",
+    }
+)
+GOOGLE_DOMAIN_COOKIE_NAMES = GOOGLE_ACCOUNT_COOKIE_NAMES | frozenset(
+    {
+        "__Secure-1PSIDTS",
+        "__Secure-3PSIDTS",
+        "__Secure-1PSIDRTS",
+        "__Secure-3PSIDRTS",
+        "__Secure-1PAPISID",
+        "__Secure-3PAPISID",
+        "__Secure-1PSIDCC",
+        "__Secure-3PSIDCC",
+        "SIDCC",
+        "NID",
+        "AEC",
+        "1P_JAR",
     }
 )
 _SAFE_COOKIE_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
@@ -81,11 +97,24 @@ def _normalize_same_site(value: Any) -> Optional[str]:
     raw = str(value or "").strip().lower()
     if raw == "strict":
         return "Strict"
-    if raw == "none":
+    if raw in {"none", "no_restriction"}:
         return "None"
     if raw == "lax":
         return "Lax"
     return None
+
+
+def _is_secure_cookie_for_samesite_none(cookie: Mapping[str, Any]) -> bool:
+    """Return True when Playwright/Chromium accepts SameSite=None on this cookie.
+
+    Playwright's ``rewriteCookies`` derives ``secure`` from ``url.protocol === "https:"``
+    whenever ``url`` is present, overriding any explicit ``secure`` flag. Only fall back
+    to ``cookie["secure"]`` when ``url`` is absent or empty.
+    """
+    url = str(cookie.get("url") or "").strip()
+    if url:
+        return url.lower().startswith("https://")
+    return bool(cookie.get("secure"))
 
 
 def is_partitioned_cookie(cookie: Any) -> bool:
@@ -150,6 +179,16 @@ def _build_cookie_from_mapping(
         cookie["path"] = "/"
         origin = urlparse(cookie.get("url") or (f"https://{domain.lstrip('.')}/" if domain else default_url))
         cookie["url"] = f"https://{origin.netloc}/" if origin.netloc else default_url
+    # Chromium / RFC 6265bis silently drops any cookie with SameSite=None unless
+    # the effective Secure attribute is True (Playwright derives Secure from the
+    # url scheme when url is set, otherwise from cookie["secure"]). Browser
+    # exporters often emit sameSite="None"/"no_restriction" on non-secure Google
+    # session cookies (SID, HSID, APISID, SIDCC); strip invalid SameSite=None so
+    # Playwright/CDP stores the cookie instead of silently discarding auth state.
+    if cookie.get("sameSite") == "None" and not _is_secure_cookie_for_samesite_none(
+        cookie
+    ):
+        cookie.pop("sameSite", None)
     return cookie
 
 
@@ -189,13 +228,18 @@ def parse_browser_cookie_payload(
         cookie: Dict[str, Any] = {
             "name": cookie_name,
             "value": value.strip(),
-            "url": default_url,
             "path": "/",
             "secure": default_url.startswith("https://"),
         }
+        if cookie_name in GOOGLE_DOMAIN_COOKIE_NAMES:
+            cookie["domain"] = ".google.com"
+        else:
+            cookie["url"] = default_url
         if cookie_name.startswith("__Secure-") or cookie_name.startswith("__Host-"):
             cookie["secure"] = True
         if cookie_name.startswith("__Host-"):
+            cookie.pop("domain", None)
+            cookie["url"] = default_url
             cookie["path"] = "/"
         cookies.append(cookie)
     return cookies
@@ -374,7 +418,11 @@ def _cookie_mapping_matches_url(cookie: Dict[str, Any], target_url: str) -> bool
         return False
 
     domain = str(cookie.get("domain") or "").strip().lower()
-    host_only = bool(cookie.get("hostOnly"))
+    raw_host_only = cookie.get("hostOnly")
+    if raw_host_only is None:
+        host_only = not domain.startswith(".")
+    else:
+        host_only = bool(raw_host_only)
     if domain:
         normalized_domain = domain.lstrip(".")
         if host_only:
