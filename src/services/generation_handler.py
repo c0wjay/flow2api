@@ -31,9 +31,19 @@ from ..core.account_tiers import (
     supports_model_for_tier,
 )
 from ..core.model_resolver import MODEL_SUPPORTED_ASPECTS, MODEL_SUPPORTED_SIZES
-from .file_cache import FileCache
+from .file_cache import FileCache, ImageCacheError
 from .flow_cookies import FlowCookieJar
-from .flow_current import ImageResultError, is_content_policy_error
+from .flow_current import is_content_policy_error
+from .flow_errors import (
+    DAILY_QUOTA_CODE,
+    POLICY_CODES,
+    UNUSUAL_ACTIVITY_CODE,
+    USER_QUOTA_CODE,
+    ImageNotSentError,
+    ImageRefusedError,
+    ImageResultError,
+    image_diagnostic,
+)
 
 # media_id -> (token_id, project_id) of completed videos. Extend must run on the same account and project
 # as the source clip, otherwise Google returns NOT_FOUND (code=[5]) when projects or tokens rotate.
@@ -1457,7 +1467,7 @@ def _apply_current_flow_model_catalog():
         for size in ("", *MODEL_SUPPORTED_SIZES[family]):
             suffix = f"-{aspect}" + (f"-{size}" if size else "")
             source = MODEL_CONFIG["gemini-3.1-flash-image-thinking-medium" + suffix]
-            register(family + suffix, dict(source), "Nano Banana 3", listed=True)
+            register(family + suffix, dict(source, verified_image=True), "Nano Banana 3", listed=True)
 
     register(
         "nano-banana-3",
@@ -2420,20 +2430,39 @@ class GenerationHandler:
                 progress=100,
             )
 
-        async def _finalize_failure(message, status_code, *, outcome="failed", count_error=False):
+        async def _finalize_failure(
+            message, status_code, *, outcome="failed", count_error=False, details=None
+        ):
             request_log_state["finalized"] = True
             if count_error and token is not None:
                 await self.token_manager.record_error(token.id)
             duration = time.time() - start_time
             record_generation_result(generation_type, outcome, duration)
-            status = "cancelled" if outcome == "cancelled" else "failed"
-            perf_trace.update(status=status, total_ms=int(duration * 1000), error=message)
+            status = outcome if outcome in ("cancelled", "outcome_unknown") else "failed"
+            perf_trace.update(
+                details or {}, status=status, total_ms=int(duration * 1000), error=message
+            )
             await self._log_request(
                 selected_token_id, request_operation, request_payload,
                 {"error": message, "performance": perf_trace}, status_code, duration,
                 log_id=request_log_state.get("id"), status_text=status,
                 progress=request_log_state.get("progress", 0),
             )
+
+        async def _settle_image_failure(failure):
+            # 냉각과 로그 기록을 한 단계로 끝낸다. 도중에 연결이 끊겨도 거절이 499로 바뀌지 않는다.
+            try:
+                if failure["cooldown"] == "quota":
+                    await self._record_quota_cooldown(
+                        token, "image", model, per_model=failure["per_model"]
+                    )
+                elif failure["cooldown"] == "risk":
+                    self.load_balancer.mark_risk_cooldown(token.id, "image")
+            finally:
+                await _finalize_failure(
+                    failure["message"], failure["status_code"], outcome=failure["outcome"],
+                    count_error=failure["count_error"], details=failure["details"],
+                )
 
         async def _finalize_result():
             if generation_result.get("success"):
@@ -2749,6 +2778,21 @@ class GenerationHandler:
                     )
 
             except Exception as e:
+                image_failure = (
+                    self._classify_image_failure(
+                        e, bool(model_config.get("verified_image")),
+                        accepted=bool(response_state.get("image_accepted")),
+                    )
+                    if generation_type == "image" else None
+                )
+                if image_failure:
+                    # 제출 이후의 장애와 검증 모델의 거절은 계정 전환이나 새 생성 요청으로 복구하지 않는다.
+                    await _run_shielded_cleanup(_settle_image_failure(image_failure))
+                    yield self._create_error_response(
+                        image_failure["message"], status_code=image_failure["status_code"],
+                        error_code=image_failure["error_code"], details=image_failure["details"],
+                    )
+                    return
                 error_msg = f"生成失败: {str(e)}"
                 debug_logger.log_error(f"[GENERATION] 生成失败: {error_msg}")
                 policy_refused = is_content_policy_error(e)
@@ -2876,6 +2920,87 @@ class GenerationHandler:
         else:
             return "没有可用的Token进行视频生成。所有Token都处于禁用、冷却、配额耗尽或已过期状态。"
 
+    def _classify_image_failure(
+        self, error: Exception, verified_image: bool, *, accepted: bool = False
+    ) -> Optional[Dict[str, Any]]:
+        """계정 전환 없이 끝낼 이미지 실패를 분류한다. None이면 기존 경로가 처리한다."""
+        failure = dict(
+            message="Flow image outcome unknown: no downloadable media confirmed. "
+                    "Check project history before resubmitting.",
+            status_code=409, error_code="outcome_unknown", outcome="outcome_unknown",
+            cooldown=None, per_model=False, count_error=False,
+        )
+        if isinstance(error, ImageCacheError):
+            failure["details"] = {
+                "diagnostic": image_diagnostic(
+                    error.stage, http_status=error.diagnostic["httpStatus"], elapsed_ms=error.elapsed_ms
+                ),
+                "cache": error.diagnostic,
+            }
+            return failure
+        failure["details"] = {
+            "diagnostic": getattr(error, "diagnostic", None) or image_diagnostic("unclassified")
+        }
+        if getattr(error, "outcome_unknown", False) or getattr(error, "submission_uncertain", False):
+            return failure
+        if not verified_image:
+            return None
+        if isinstance(error, ImageNotSentError):
+            failure.update(
+                message="Flow image request was not sent. Nothing was generated.",
+                status_code=503, error_code="submission_not_sent", outcome="failed",
+                count_error=error.token_fault,
+            )
+            return failure
+        if accepted:
+            # Flow가 이미 생성을 접수했다. 뒤이은 예외의 문구가 무엇이든 미전송이나 거절로 보지 않는다.
+            failure["details"] = {"diagnostic": image_diagnostic("result_processing")}
+            return failure
+        text = str(error).lower()
+        if isinstance(error, ImageRefusedError):
+            code = error.code
+        elif is_content_policy_error(error):
+            code = next((code for code in sorted(POLICY_CODES) if code.lower() in text), None)
+        elif self._is_quota_exhausted_error(error):
+            code = DAILY_QUOTA_CODE if self._is_per_model_daily_quota_error(error) else USER_QUOTA_CODE
+        elif self._is_unusual_activity_error(error):
+            code = UNUSUAL_ACTIVITY_CODE
+        else:
+            # 계정, 프로젝트, 업로드, 캡차 단계의 실패다. 원문 대신 정수 코드와 고정 문구만 남긴다.
+            http = re.search(r"http error (\d{3})\b", text)
+            curl = re.search(r"curl: \((\d{1,3})\)", text)
+            reason = " (captcha failed)" if "captcha" in text else ""
+            failure.update(
+                message=f"Flow image request was not sent{reason}. Nothing was generated.",
+                status_code=503, error_code="submission_not_sent", outcome="failed",
+                count_error=self._should_count_token_error(error),
+                details={"diagnostic": image_diagnostic(
+                    "pre_submission", http_status=int(http[1]) if http else None,
+                    curl_code=int(curl[1]) if curl else None, rpc_code=getattr(error, "rpc_code", None),
+                )},
+            )
+            return failure
+        if not isinstance(error, ImageRefusedError):
+            # 업로드나 제출 전 확인에서 멈춘 경우다. 생성 요청은 보내지 않았다.
+            failure["details"] = {"diagnostic": image_diagnostic("pre_submission", rpc_code=code)}
+        failure["outcome"] = "failed"
+        if code is None or code in POLICY_CODES:
+            failure.update(
+                message=f"Flow refused the image request (content_blocked): {code or 'policy'}",
+                status_code=400, error_code="content_policy_violation",
+            )
+            return failure
+        # 429와 5xx는 클라이언트가 자동으로 다시 보내므로 403을 쓴다.
+        failure.update(message=f"Flow refused the image request: {code}", status_code=403)
+        if code == UNUSUAL_ACTIVITY_CODE:
+            failure.update(error_code="unusual_activity", cooldown="risk")
+        else:
+            failure.update(
+                error_code="quota_exhausted", per_model=code == DAILY_QUOTA_CODE,
+                cooldown=None if getattr(error, "pre_upload_skip", False) else "quota",
+            )
+        return failure
+
     @staticmethod
     def _is_quota_exhausted_error(error: Union[Exception, str]) -> bool:
         """账号配额或单模型每日配额耗尽：换一个账号通常可以成功。"""
@@ -2958,7 +3083,11 @@ class GenerationHandler:
         reCAPTCHA 获取失败、验证码供应商错误、打码资源不足等问题通常不是账号本身异常；
         若将其纳入连续错误，会在回归测试或代理波动时把 token 自动打成 inactive。
         """
-        if isinstance(error, (ImageResultError, TimeoutError, ConnectionError)):
+        if isinstance(error, ImageNotSentError):
+            return error.token_fault
+        if isinstance(
+            error, (ImageResultError, ImageRefusedError, TimeoutError, ConnectionError)
+        ):
             return False
         if is_content_policy_error(error):
             return False
@@ -3281,6 +3410,26 @@ class GenerationHandler:
                     f"[UPLOAD_CACHE] 清理上传缓存失败: {type(exc).__name__}"
                 )
 
+    async def _deliver_verified_image(
+        self, url, model_config, resolution, response_state, stage="image_delivery"
+    ):
+        try:
+            persist = config.cache_enabled
+            value = await self.file_cache.cache_signed_image(
+                url, model_config["aspect_ratio"], resolution, persist=persist
+            )
+            if persist:
+                return f"{self._get_base_url(response_state)}/tmp/{value}"
+            if not value.startswith("data:image/png;base64,"):
+                raise ValueError
+            return value
+        except ImageCacheError as error:
+            error.stage = stage
+            raise
+        except Exception:
+            pass
+        raise ImageResultError("Image verification failed", image_diagnostic(stage))
+
     async def _handle_image_generation(
         self,
         token,
@@ -3424,6 +3573,12 @@ class GenerationHandler:
                 and not segment_edits
             )
             extra_gen_kwargs: Dict[str, Any] = {}
+            verified_image = model_config.get("verified_image", False)
+            if verified_image:
+                extra_gen_kwargs["verified_image"] = True
+                # Lyra 기본 모델도 1K를 명시한다. 생략하면 서비스 기본 해상도가 달라질 수 있다.
+                if not upsample_resolution:
+                    extra_gen_kwargs["image_resolution"] = 1
             effective_thinking_level = (
                 thinking_level
                 if thinking_level is not None
@@ -3439,6 +3594,9 @@ class GenerationHandler:
                     normalized_image_count = max(1, min(4, int(image_count)))
                 except (TypeError, ValueError):
                     normalized_image_count = 1
+            if verified_image and normalized_image_count != 1:
+                yield self._generation_error_response(generation_result, "Expected one image", 400)
+                return
             if normalized_image_count > 1:
                 extra_gen_kwargs["image_count"] = normalized_image_count
 
@@ -3469,7 +3627,8 @@ class GenerationHandler:
                         return res
                     except Exception as native_err:
                         if (
-                            _is_non_retryable_submission_error(native_err)
+                            verified_image
+                            or _is_non_retryable_submission_error(native_err)
                             or "not found" in str(native_err).lower().replace("_", " ")
                             or _STALE_MEDIA_GRPC_NOT_FOUND_RE.search(str(native_err).lower())
                             or _is_stale_uploaded_media_error(native_err)
@@ -3516,6 +3675,7 @@ class GenerationHandler:
             except Exception as gen_err:
                 if (
                     images
+                    and not verified_image
                     and upload_cache_hits > 0
                     and _is_stale_uploaded_media_error(gen_err)
                 ):
@@ -3554,10 +3714,13 @@ class GenerationHandler:
                     ) = await _invoke_generate_image(image_inputs)
                 else:
                     raise
+            finally:
+                if image_trace is not None:
+                    image_trace["generate_api_ms"] = int(
+                        (time.time() - generate_started_at) * 1000
+                    )
+            response_state["image_accepted"] = True
             if image_trace is not None:
-                image_trace["generate_api_ms"] = int(
-                    (time.time() - generate_started_at) * 1000
-                )
                 image_trace["upstream_trace"] = upstream_trace
                 attempts = (
                     upstream_trace.get("generation_attempts")
@@ -3593,6 +3756,10 @@ class GenerationHandler:
                 )
                 if item_url:
                     image_entries.append((item.get("name"), str(item_url)))
+            if verified_image and len(image_entries) != 1:
+                raise ImageResultError(
+                    "Ambiguous image response", image_diagnostic("result_processing")
+                )
             if not image_entries:
                 yield self._generation_error_response(
                     generation_result, "生成结果为空", 502
@@ -3603,7 +3770,7 @@ class GenerationHandler:
             origin_urls = [url for _, url in image_entries]
             response_state["generated_assets"] = {
                 "type": "image",
-                "origin_image_url": image_url,
+                "origin_image_url": None if verified_image else image_url,
             }
             if len(origin_urls) > 1:
                 response_state["generated_assets"]["origin_image_urls"] = origin_urls
@@ -3693,7 +3860,7 @@ class GenerationHandler:
                 response_state["urls"] = final_urls
                 response_state["generated_assets"] = {
                     "type": "image",
-                    "origin_image_url": image_url,
+                    "origin_image_url": None if verified_image else image_url,
                     "origin_image_urls": origin_urls,
                     "final_image_url": final_urls[0],
                     "final_image_urls": final_urls,
@@ -3777,18 +3944,27 @@ class GenerationHandler:
                             # 2K/4K 图片统一落盘为真实文件，日志里只保留链接。
                             response_state["generated_assets"] = {
                                 "type": "image",
-                                "origin_image_url": image_url,
+                                "origin_image_url": None if verified_image else image_url,
                                 "upscaled_image": {"resolution": resolution_name},
                             }
 
+                            if verified_image and not str(encoded_image).startswith("https://"):
+                                raise ImageResultError(
+                                    "Unverified upsample result", image_diagnostic("upsample_result")
+                                )
                             if str(encoded_image).startswith("https://"):
-                                response_state["url"] = encoded_image
+                                if verified_image:
+                                    encoded_image = await self._deliver_verified_image(
+                                        encoded_image, model_config, resolution_name, response_state
+                                    )
+                                stored_url = None if encoded_image.startswith("data:") else encoded_image
+                                response_state["url"] = stored_url
                                 response_state["generated_assets"]["upscaled_image"][
                                     "url"
-                                ] = encoded_image
+                                ] = stored_url
                                 response_state["generated_assets"]["upscaled_image"][
                                     "delivery_mode"
-                                ] = "frontend_url"
+                                ] = ("verified_png" if verified_image else "frontend_url")
                                 self._mark_generation_succeeded(generation_result)
                                 if stream:
                                     yield self._create_stream_chunk(
@@ -3892,14 +4068,17 @@ class GenerationHandler:
                                 )
                             break  # 空结果不重试
 
+                    except (ImageResultError, ImageCacheError):
+                        raise
                     except Exception as e:
-                        error_str = str(e)
+                        retry_reason = self.flow_client._get_retry_reason(str(e))
+                        # 검증 모델은 예외 원문을 로그나 스트림에 남기지 않는다.
+                        error_str = type(e).__name__ if verified_image else str(e)
                         debug_logger.log_error(
                             f"[UPSAMPLE] 放大失败 (尝试 {retry_attempt + 1}/{max_retries}): {error_str}"
                         )
                         
                         # 检查是否是可重试错误（403、reCAPTCHA、超时等）
-                        retry_reason = self.flow_client._get_retry_reason(error_str)
                         if retry_reason and retry_attempt < max_retries - 1:
                             if stream:
                                 yield self._create_stream_chunk(
@@ -3930,7 +4109,13 @@ class GenerationHandler:
 
             final_urls: List[str] = list(origin_urls)
             cache_started_at = time.time()
-            if config.cache_enabled:
+            if verified_image:
+                final_urls = [await self._deliver_verified_image(
+                    image_url, model_config, "2K" if native_2k_used else "1K", response_state,
+                    # 확대에 실패해 원본으로 돌아온 경우에는 전달 실패의 원인도 확대 단계다.
+                    stage="upsample_result" if upsample_resolution and media_id else "image_delivery",
+                )]
+            elif config.cache_enabled:
                 await self._update_request_log_progress(
                     request_log_state,
                     token_id=token.id,
@@ -3984,13 +4169,13 @@ class GenerationHandler:
             # 返回结果
             # 存储URL用于日志记录
             local_url = final_urls[0]
-            response_state["url"] = local_url
+            response_state["url"] = None if verified_image and local_url.startswith("data:") else local_url
             if len(final_urls) > 1:
                 response_state["urls"] = final_urls
             final_assets = {
                 "type": "image",
-                "origin_image_url": image_url,
-                "final_image_url": local_url,
+                "origin_image_url": None if verified_image else image_url,
+                "final_image_url": response_state["url"],
             }
             if len(final_urls) > 1:
                 final_assets["origin_image_urls"] = origin_urls
@@ -5335,6 +5520,7 @@ class GenerationHandler:
         status_code: int = 500,
         *,
         error_code: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
     ) -> str:
         """创建错误响应"""
         import json
@@ -5350,6 +5536,9 @@ class GenerationHandler:
             }
         }
 
+        if error_code == "outcome_unknown":
+            error["error"].update(type="server_error", outcome_unknown=True)
+        error["error"].update(details or {})
         return json.dumps(error, ensure_ascii=False)
 
     def _get_base_url(self, response_state: Optional[Dict[str, Any]] = None) -> str:

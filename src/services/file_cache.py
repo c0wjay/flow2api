@@ -1,6 +1,13 @@
 """File caching service"""
 
 import os
+import re
+import base64
+import io
+import secrets
+import ssl
+import socket
+from http.client import HTTPSConnection
 import asyncio
 import hashlib
 import time
@@ -8,10 +15,206 @@ import mimetypes
 from pathlib import Path
 from typing import Optional, Dict, Any
 from datetime import datetime, timedelta
-from urllib.parse import urlparse
+from urllib.parse import unquote_to_bytes, urlparse
 from curl_cffi.requests import AsyncSession
 from ..core.config import config
 from ..core.logger import debug_logger
+
+
+_MAX_IMAGE_BYTES = 24 * 1024 * 1024
+_IMAGE_ORIGIN = "flow-content.google"
+_IMAGE_RATIOS = {
+    "IMAGE_ASPECT_RATIO_LANDSCAPE": 16 / 9,
+    "IMAGE_ASPECT_RATIO_PORTRAIT": 9 / 16,
+    "IMAGE_ASPECT_RATIO_SQUARE": 1.0,
+    "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_THREE": 4 / 3,
+    "IMAGE_ASPECT_RATIO_PORTRAIT_THREE_FOUR": 3 / 4,
+}
+
+
+def signed_image_location(url: str):
+    if (not isinstance(url, str) or len(url) > 16384 or not url.isascii()
+            or any(ord(c) <= 32 or ord(c) == 127 for c in url)
+            or any(c in url for c in ("\\", "#"))):
+        raise ValueError
+    parsed = urlparse(url)
+    if (parsed.scheme != "https" or parsed.netloc != _IMAGE_ORIGIN or parsed.params or not parsed.query
+            or not parsed.path.startswith("/image/") or len(parsed.path) <= 7
+            or any(part in ("", ".", "..") for part in parsed.path.split("/")[2:])
+            or "%" in parsed.path):
+        raise ValueError
+    return parsed
+
+
+_SIGNATURE_FIELDS = frozenset({"signature", "sig", "x-goog-signature"})
+_SIGNING_METADATA = frozenset({
+    "expires", "keyname", "keyid", "key-id", "key-pair-id", "policy", "googleaccessid",
+    "x-goog-algorithm", "x-goog-credential", "x-goog-date", "x-goog-expires",
+    "x-goog-signedheaders", "x-goog-security-token", "x-goog-keyname",
+    "x-goog-key-id", "x-goog-user-project", "generation", "authuser",
+})
+
+
+def original_image_query(parsed) -> bool:
+    # CDN 키 식별자는 서명과 함께 올 수 있다. 원본 크기를 바꾸는 옵션과 알 수 없는 키는 거부한다.
+    # 검증 과정에서 원문 인코딩, 순서, 서명의 '+'를 변경하지 않는다.
+    if parsed.query.count("&") >= 16:
+        return False
+    keys = set()
+    for field in parsed.query.split("&"):
+        key, _, raw = field.partition("=")
+        key = key.lower()
+        if (key in keys or not raw or key not in _SIGNATURE_FIELDS | _SIGNING_METADATA
+                or re.search(r"%(?![0-9a-fA-F]{2})", raw)):
+            return False
+        value = unquote_to_bytes(raw)
+        if any(c < 33 or c > 126 or c in b"&;#?\\%" for c in value):
+            return False
+        keys.add(key)
+    return len(keys & _SIGNATURE_FIELDS) == 1
+
+
+_IMAGE_FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP"}
+_BINARY_MIME = "application/octet-stream"
+
+
+class ImageCacheError(ValueError):
+    outcome_unknown = True
+
+    def __init__(self, diagnostic, elapsed_ms=None):
+        super().__init__("Image cache verification failed")
+        self.diagnostic = diagnostic.copy()
+        self.elapsed_ms = elapsed_ms
+        self.stage = "image_delivery"
+
+
+def _redirect_class(headers):
+    locations = headers.get_all("Location", [])
+    if not locations:
+        return "missing"
+    if len(locations) != 1 or len(locations[0]) > 16384:
+        return "invalid"
+    try:
+        target = urlparse(locations[0])
+    except ValueError:
+        return "invalid"
+    if not target.netloc and not target.scheme:
+        return "relative"
+    if target.scheme == "https" and target.netloc == _IMAGE_ORIGIN:
+        return "same_origin"
+    return "other"
+
+
+def _read_signed_image(url: str, aspect: str, resolution: str, diag: dict) -> bytes:
+    # 진단에는 고정된 단계, 분류, 숫자만 넣는다. 원문 URL과 예외 메시지는 제외한다.
+    diag["stage"] = "decoder_import"
+    from PIL import Image
+
+    diag["stage"] = "origin"
+    parsed = signed_image_location(url)
+    diag["stage"] = "signed_query"
+    if not original_image_query(parsed):
+        raise ValueError
+    diag["stage"] = "request_shape"
+    ratio = _IMAGE_RATIOS[aspect]
+    # 요청 등급은 출력 픽셀 수와 일치하지 않을 수 있다. 실제 크기를 검증하고 보존한다.
+    scale, max_edge = {"1K": (1, 3072), "2K": (2, 4096), "4K": (4, 4096)}[resolution]
+    target = parsed.path + "?" + parsed.query
+    diag["stage"] = "tls_context"
+    connection = HTTPSConnection(_IMAGE_ORIGIN, timeout=12, context=ssl.create_default_context())
+    try:
+        diag["stage"] = "request"
+        connection.request("GET", target, headers={
+            "Accept": "image/png,image/jpeg,image/webp,application/octet-stream;q=0.8",
+            "Referer": "https://flow.google.com/",
+        })
+        diag["stage"] = "response"
+        with connection.getresponse() as response:
+            headers = response.headers
+            status = response.status
+            diag["httpStatus"] = status if type(status) is int and 100 <= status <= 599 else None
+            mime = headers.get_content_type()
+            fmt = _IMAGE_FORMATS.get(mime)
+            diag["contentTypeClass"] = (
+                "missing" if "Content-Type" not in headers else
+                mime if fmt or mime in (_BINARY_MIME, "text/html", "application/json") else "other"
+            )
+            if 300 <= status < 400:
+                diag.update(stage="redirect", redirectClass=_redirect_class(headers))
+                raise ValueError
+            diag["stage"] = "http_status"
+            if status != 200:
+                raise ValueError
+            diag["stage"] = "content_type"
+            if len(headers.get_all("Content-Type", [])) != 1 or (not fmt and mime != _BINARY_MIME):
+                raise ValueError
+            diag["stage"] = "content_encoding"
+            encodings = [v.strip().lower() for v in headers.get_all("Content-Encoding", [])]
+            if encodings not in ([], ["identity"]):
+                raise ValueError
+            diag["stage"] = "framing"
+            lengths = headers.get_all("Content-Length", [])
+            transfer = [v.strip().lower() for v in headers.get_all("Transfer-Encoding", [])]
+            if ("Content-Range" in headers or transfer not in ([], ["chunked"])
+                    or (transfer and lengths) or len(lengths) > 1):
+                raise ValueError
+            diag["stage"] = "declared_length"
+            if lengths and (not lengths[0].isdigit() or not 0 < int(lengths[0]) <= _MAX_IMAGE_BYTES):
+                raise ValueError
+            data = io.BytesIO()
+            deadline = time.monotonic() + 30
+            diag["stage"] = "body_read"
+            while True:
+                chunk = response.read1(min(65536, _MAX_IMAGE_BYTES + 1 - data.tell()))
+                if time.monotonic() > deadline:
+                    raise TimeoutError
+                if data.tell() + len(chunk) > _MAX_IMAGE_BYTES:
+                    diag["stage"] = "byte_cap"
+                    raise ValueError
+                if not chunk:
+                    break
+                data.write(chunk)
+            if not data.tell() or (lengths and data.tell() != int(lengths[0])):
+                diag["stage"] = "body_length"
+                raise ValueError
+    finally:
+        connection.close()
+
+    # 일반 바이너리 응답은 허용한 세 디코더로만 식별한다. 명시된 이미지 형식은 반드시 일치해야 한다.
+    diag["stage"] = "identify"
+    data.seek(0)
+    with Image.open(data, formats=list(_IMAGE_FORMATS.values())) as image:
+        w, h = image.size
+        detected = image.format
+        diag.update(decodedFormat=detected if detected in _IMAGE_FORMATS.values() else "other",
+                    width=w, height=h, stage="format_match")
+        if detected not in _IMAGE_FORMATS.values() or (fmt and detected != fmt):
+            raise ValueError
+        diag["stage"] = "dimensions"
+        if (min(w, h) < 512 * scale or max(w, h) < 960 * scale
+                or max(w, h) > max_edge or w * h > 24_000_000):
+            raise ValueError
+        diag["stage"] = "aspect"
+        if abs(w / h / ratio - 1) > 0.05:
+            raise ValueError
+        diag["stage"] = "frame_count"
+        if getattr(image, "n_frames", 1) != 1:
+            raise ValueError
+        diag["stage"] = "verify"
+        image.verify()
+    diag["stage"] = "decode"
+    data.seek(0)
+    with Image.open(data, formats=[detected]) as image:
+        image.load()
+        pixels = image.convert("RGBA" if image.has_transparency_data else "RGB")
+        pixels.info.clear()
+        diag["stage"] = "encode_png"
+        output = io.BytesIO()
+        pixels.save(output, format="PNG")
+        diag["stage"] = "png_cap"
+        if output.tell() > _MAX_IMAGE_BYTES:
+            raise ValueError
+        return output.getvalue()
 
 
 class FileCache:
@@ -311,6 +514,37 @@ class FileCache:
             message = message.split(":", 1)[1].strip() or "未知错误"
 
         return message
+
+    async def cache_signed_image(
+        self, url: str, aspect: str, resolution: str, *, persist: bool
+    ) -> str:
+        diag = dict(stage="start", httpStatus=None, contentTypeClass="unknown",
+                    decodedFormat=None, width=None, height=None, redirectClass="none")
+        started_at = time.monotonic()
+        try:
+            content = await asyncio.wait_for(
+                asyncio.to_thread(_read_signed_image, url, aspect, resolution, diag), timeout=50
+            )
+            if not persist:
+                diag["stage"] = "inline_png"
+                return "data:image/png;base64," + base64.b64encode(content).decode("ascii")
+            diag["stage"] = "write_png"
+            filename = secrets.token_hex(24) + ".png"
+            await asyncio.to_thread(self._write_cached_content, self.cache_dir / filename, content)
+            return filename
+        except ssl.SSLCertVerificationError:
+            diag["stage"] = "tls_certificate"
+        except ssl.SSLError:
+            diag["stage"] = "tls_transport"
+        except socket.gaierror:
+            diag["stage"] = "dns"
+        except TimeoutError:
+            diag = dict(diag, stage="timeout")
+        except ConnectionError:
+            diag["stage"] = "connection"
+        except Exception:
+            pass
+        raise ImageCacheError(diag, int((time.monotonic() - started_at) * 1000)) from None
 
     async def download_and_cache(self, url: str, media_type: str) -> str:
         """

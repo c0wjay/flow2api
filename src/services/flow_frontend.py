@@ -21,6 +21,11 @@ from curl_cffi.requests.cookies import CurlMorsel
 from ..core.logger import debug_logger
 from .browser_cookie_utils import serialize_cookie_header_for_url
 from .flow_cookies import FlowCookieJar
+from .file_cache import original_image_query, signed_image_location
+from .flow_errors import GuardedTransportError, explicit_image_refusal, guarded_image_failure
+
+
+_IMAGE_SLOTS = ((5, 10), (6, 0, 13), (6, 5, 1))
 
 
 class FlowFrontendMixin:
@@ -127,6 +132,12 @@ class FlowFrontendMixin:
                     return code
         return ""
 
+    @staticmethod
+    def _rpc_rejection(message: str, code: Any) -> RuntimeError:
+        error = RuntimeError(message)
+        error.rpc_code = code
+        return error
+
     @classmethod
     def _raise_batchexecute_error(
         cls,
@@ -141,26 +152,27 @@ class FlowFrontendMixin:
                     code = item[5] if len(item) > 5 and item[5] is not None else None
                     if code is None and len(item) > 6:
                         code = item[6]
+                    raw_code = code
                     code = code if code is not None else "unknown"
                     if str(code) == "401":
-                        raise RuntimeError(
+                        raise cls._rpc_rejection(
                             "Flow 登录认证失败：Google Cookie 已失效、不完整，或来自不同账号 "
-                            f"(rpc={rpc_id}, code=401)"
+                            f"(rpc={rpc_id}, code=401)", raw_code
                         )
-                    raise RuntimeError(
-                        f"Flow frontend RPC rejected: rpc={rpc_id}, code={code}"
+                    raise cls._rpc_rejection(
+                        f"Flow frontend RPC rejected: rpc={rpc_id}, code={code}", raw_code
                     )
                 if item[0] != "wrb.fr" or item[1] != rpc_id:
                     continue
                 error_detail = item[5] if len(item) > 5 else None
                 error_code = cls._extract_frontend_rpc_error_code(error_detail)
                 if error_code:
-                    raise RuntimeError(
-                        f"Flow frontend RPC rejected: rpc={rpc_id}, error={error_code}"
+                    raise cls._rpc_rejection(
+                        f"Flow frontend RPC rejected: rpc={rpc_id}, error={error_code}", error_code
                     )
                 if item[2] is None and error_detail is not None:
-                    raise RuntimeError(
-                        f"Flow frontend RPC rejected: rpc={rpc_id}, code={error_detail}"
+                    raise cls._rpc_rejection(
+                        f"Flow frontend RPC rejected: rpc={rpc_id}, code={error_detail}", error_detail
                     )
 
     async def _resolve_flow_frontend_cookie_header(
@@ -720,6 +732,75 @@ class FlowFrontendMixin:
             raise RuntimeError("Flow frontend image RPC returned no downloadable media")
         return {"media": media, "frontendRpc": "ogiZ0b"}
 
+    @staticmethod
+    def _image_slots(payload):
+        for path in _IMAGE_SLOTS:
+            value = payload
+            for index in path:
+                if not isinstance(value, list) or index >= len(value):
+                    value = None
+                    break
+                value = value[index]
+            yield value if isinstance(value, str) and 0 < len(value) <= 16384 else None
+
+    @classmethod
+    def image_slot_summary(cls, payload, output):
+        # URL이나 해시를 남기지 않고 세 위치의 일치 여부와 경로 유형만 반환한다.
+        slots = tuple(cls._image_slots(payload))
+        match = []
+        signed = []
+        for value in slots:
+            try:
+                parsed = signed_image_location(value)
+            except ValueError:
+                match.append(False)
+                signed.append(False)
+                continue
+            match.append(parsed.path.lower() == "/image/" + output.lower())
+            signed.append(original_image_query(parsed))
+        return {
+            "equal": [slots[i] is not None and slots[i] == slots[j] for i, j in ((0, 1), (0, 2), (1, 2))],
+            "output_path": match,
+            "signature_only": signed,
+        }
+
+    @classmethod
+    def _unique_image_url(cls, payload, *, repeated_output=None):
+        # 같은 원본이 세 위치에 반복되는 경우에만 예외적으로 중복을 허용한다.
+        repeated = repeated_output is not None
+        if repeated:
+            summary = cls.image_slot_summary(payload, repeated_output)
+            if not all(all(flags) for flags in summary.values()):
+                raise ValueError("Unconfirmed image slots")
+        stack = [(payload, 0)]
+        found = None
+        count = 0
+        for _ in range(4096):
+            if not stack:
+                if repeated and count != len(_IMAGE_SLOTS):
+                    break
+                return found
+            item, depth = stack.pop()
+            if isinstance(item, (list, dict)):
+                if depth >= 20 or len(item) + len(stack) > 4096:
+                    break
+                children = item.values() if isinstance(item, dict) else item
+                stack.extend((child, depth + 1) for child in children)
+            elif isinstance(item, str) and item[:8].lower().startswith(("https://", "http://")):
+                if len(item) > 16384:
+                    break
+                path = urlparse(item).path.lower()
+                if path.startswith("/video/"):
+                    break
+                if repeated or path.startswith("/image/"):
+                    signed_image_location(item)
+                    if (any(label in path for label in ("thumb", "preview", "avatar"))
+                            or (found is not None and (not repeated or found != item))):
+                        break
+                    found = item
+                    count += 1
+        raise ValueError("Ambiguous image response")
+
     async def _resolve_frontend_image_generation_response(
         self,
         payload: Any,
@@ -727,6 +808,7 @@ class FlowFrontendMixin:
         google_cookies: Optional[str] = None,
         token_id: Optional[int] = None,
         project_id: Optional[str] = None,
+        verified_inputs: Optional[List[Dict]] = None,
     ) -> Dict[str, Any]:
         """Normalize ogiZ0b output and resolve unresolved UUID items via as29s get_media.
 
@@ -735,7 +817,36 @@ class FlowFrontendMixin:
         download URL for each unresolved UUID while preserving item order and skipping
         get_media calls for items that already resolved inline.
         """
+        if verified_inputs is not None:
+            if (not isinstance(payload, list) or not payload or not isinstance(payload[0], list)
+                    or len(payload[0]) != 1 or not self._is_uuid(project_id) or not token_id):
+                raise ValueError("Ambiguous image owner or row")
+            row = payload[0][0]
+            if not isinstance(row, list) or not row or not self._is_uuid(row[0]):
+                raise ValueError("Invalid output UUID")
+            direct = self._unique_image_url(row)
+            if not direct:
+                # 실제 응답의 네 위치는 조회 허용 조건일 뿐 다운로드 대상이 아니다.
+                for path in ((5, 5), (5, 10), (6, 0, 13), (6, 5, 0)):
+                    slot = row
+                    for index in path:
+                        if not isinstance(slot, list) or index >= len(slot):
+                            raise ValueError("Unconfirmed capability layout")
+                        slot = slot[index]
+                    if not isinstance(slot, str) or not slot.startswith("https://lh3.googleusercontent.com/asb/"):
+                        raise ValueError("Unconfirmed capability origin")
         entries = self._extract_frontend_image_entries(payload)
+        if verified_inputs is not None:
+            if len(entries) != 1 or not self._is_uuid(entries[0][0]) or (entries[0][1] or None) != direct:
+                raise ValueError("Unconfirmed image candidate")
+            excluded = {project_id.lower()}
+            for ref in verified_inputs:
+                names = [self._normalize_frontend_image_media_id(ref[k]) for k in ("name", "mediaId") if k in ref]
+                if not names or any(not self._is_uuid(name) for name in names):
+                    raise ValueError("Unconfirmed input")
+                excluded.update(name.lower() for name in names)
+            if entries[0][0].lower() in excluded:
+                raise ValueError("Image reference is not output")
         unresolved_ids = [
             media_id
             for media_id, image_url in entries
@@ -752,6 +863,8 @@ class FlowFrontendMixin:
             token_id=token_id,
             project_id=project_id,
         )
+        if verified_inputs is not None:
+            get_media_kwargs["verified_image"] = True
         resolved_urls: Dict[str, str] = {}
         used_as29s = False
         last_get_media_error: Optional[Exception] = None
@@ -763,7 +876,7 @@ class FlowFrontendMixin:
                     **get_media_kwargs,
                 )
             except Exception as exc:
-                if self._is_frontend_auth_error(exc):
+                if verified_inputs is not None or self._is_frontend_auth_error(exc):
                     raise
                 last_get_media_error = exc
                 debug_logger.log_warning(
@@ -1413,6 +1526,7 @@ class FlowFrontendMixin:
         cookie_header: str,
         timeout: int,
         cookie_jar: Optional[CookieJar] = None,
+        single_send: bool = False,
     ) -> str:
         proxy_url = None
         if self.proxy_manager:
@@ -1448,8 +1562,10 @@ class FlowFrontendMixin:
                     proxy=proxy_url,
                     timeout=max(10, min(int(timeout or 30), 30)),
                     impersonate=self._resolve_runtime_impersonate(),
-                    allow_redirects=not bool(extra),
+                    allow_redirects=not (single_send or extra),
                 )
+                if single_send and response.status_code != 200:
+                    raise GuardedTransportError(http_status=response.status_code)
                 if cookie_jar is not None:
                     self._update_flow_cookie_jar(cookie_jar, response)
                 location = response.headers.get("location")
@@ -1484,7 +1600,40 @@ class FlowFrontendMixin:
         project_id: Optional[str] = None,
         source_path: Optional[str] = None,
         cookie_storage: Optional[str] = None,
+        single_send: bool = False,
     ) -> Any:
+        request = dict(
+            rpc_id=rpc_id, argument=argument, cookie_header=cookie_header, timeout=timeout,
+            project_id=project_id, source_path=source_path, cookie_storage=cookie_storage,
+        )
+        if not single_send:
+            return await self._send_flow_frontend_rpc(**request)
+        guard: Dict[str, Any] = {"step": "bootstrap"}
+        started_at = time.monotonic()
+        try:
+            return await self._send_flow_frontend_rpc(**request, guard=guard)
+        except Exception as exc:
+            failure = guarded_image_failure(
+                rpc_id, guard["step"], exc, int((time.monotonic() - started_at) * 1000),
+                guard.get("refusal"),
+            )
+        # except 블록 밖에서 던져야 원문이 담긴 예외가 __context__로 남지 않는다.
+        raise failure
+
+    async def _send_flow_frontend_rpc(
+        self,
+        rpc_id: str,
+        argument: List[Any],
+        cookie_header: str,
+        timeout: int,
+        project_id: Optional[str] = None,
+        source_path: Optional[str] = None,
+        cookie_storage: Optional[str] = None,
+        guard: Optional[Dict[str, Any]] = None,
+    ) -> Any:
+        # guard가 있으면 한 번만 보내고, 실패한 단계를 guard에 남긴다.
+        single_send = guard is not None
+        guarded = {"single_send": True} if single_send else {}
         resolved_source_path = source_path or (
             f"/project/{project_id}" if project_id else "/projects"
         )
@@ -1518,7 +1667,7 @@ class FlowFrontendMixin:
                 page_url,
                 bootstrap_cookie_header,
                 timeout,
-                cookie_jar=cookie_jar,
+                cookie_jar=cookie_jar, **guarded,
             )
             self._remember_flow_cookies(original_cookies, cookie_jar)
             bootloader_match = re.search(
@@ -1583,6 +1732,8 @@ class FlowFrontendMixin:
         if at_token:
             request_fields["at"] = at_token
         request_body = urlencode(request_fields)
+        if single_send:
+            guard["step"] = "transport"
         try:
             response_text = await self._make_text_request(
                 method="POST",
@@ -1593,9 +1744,12 @@ class FlowFrontendMixin:
                 apply_default_client_headers=False,
                 return_error_response=True,
                 redact_sensitive_logs=True,
-                cookie_jar=cookie_jar,
+                cookie_jar=cookie_jar, **guarded,
             )
             xsrf_match = re.search(r'\["xsrf"\s*,\s*"((?:\\.|[^"\\])*)"', response_text)
+            if xsrf_match and single_send:
+                guard["step"] = "challenge"
+                raise RuntimeError("Image challenge requires manual verification")
             if xsrf_match:
                 refreshed_at = json.loads('"' + xsrf_match.group(1) + '"')
                 request_fields["at"] = refreshed_at
@@ -1619,7 +1773,16 @@ class FlowFrontendMixin:
                 )
 
             frames = self._parse_batchexecute_frames(response_text)
+            if single_send:
+                guard.update(step="rejected", refusal=explicit_image_refusal(frames, rpc_id))
             self._raise_batchexecute_error(frames, rpc_id)
+            if single_send:
+                guard["step"] = "response"
+            if single_send and sum(
+                1 for frame in frames for item in frame
+                if isinstance(item, list) and item[:1] == ["wrb.fr"]
+            ) != 1:
+                raise RuntimeError("Ambiguous image RPC response")
             payload = self._extract_batchexecute_payload(frames, rpc_id)
             if payload is None:
                 raise RuntimeError(f"Flow frontend RPC returned no payload: rpc={rpc_id}")

@@ -26,6 +26,14 @@ from ..core.account_tiers import (
 from ..core.logger import debug_logger
 from .browser_cookie_utils import validate_flow_cookie_storage
 from .flow_cookies import FlowCookieJar
+from .flow_errors import (
+    POLICY_CODES,
+    UNUSUAL_ACTIVITY_CODE,
+    ImageNotSentError,
+    ImageRefusedError,
+    ImageResultError,
+    image_diagnostic,
+)
 
 FLOW_VIDEO_UPLOAD_URL = "https://flow.google.com/upload/v1/flow/upload/video/{project_id}"
 # Flow media status codes seen on as29s/jwpduf records: 1 = processing, 3 = ready.
@@ -56,25 +64,7 @@ def _safe_updated_flow_cookies(owner, original) -> str:
 def is_content_policy_error(error: Any) -> bool:
     """Content/safety policy refusal from Flow — client-side 400, not a token fault."""
     text = str(error or "").lower()
-    return any(
-        marker in text
-        for marker in (
-            "public_error_unsafe_generation",
-            "public_error_prominent_people_filter_failed",
-            "public_error_minor_detected",
-            "public_error_child_safety",
-            "public_error_sexual_content",
-            "public_error_violence",
-            "public_error_hate_speech",
-            "content_policy_violation",
-        )
-    )
-
-
-class ImageResultError(RuntimeError):
-    """Flow accepted the image request, but its result could not be processed."""
-
-    outcome_unknown = True
+    return "content_policy_violation" in text or any(code.lower() in text for code in POLICY_CODES)
 
 
 FLOW_PAYGATE_TIER_BY_NUMBER = {
@@ -220,6 +210,7 @@ class CurrentFlowClientMixin:
         project_id: Optional[str] = None,
         source_path: Optional[str] = None,
         timeout: Optional[int] = None,
+        single_send: bool = False,
     ) -> Any:
         cookie_storage = await self._resolve_flow_frontend_cookie_storage(
             google_cookies=google_cookies,
@@ -233,6 +224,7 @@ class CurrentFlowClientMixin:
             project_id=project_id,
             source_path=source_path,
             cookie_storage=cookie_storage,
+            **({"single_send": True} if single_send else {}),
         )
 
     async def st_to_at(
@@ -315,6 +307,33 @@ class CurrentFlowClientMixin:
             "frontendRpc": "nzlxg",
         }
 
+    def _verified_image_record(self, row, output, project):
+        if (not isinstance(row, list) or len(row) < 6
+                or not self._is_uuid(output) or not self._is_uuid(project)
+                or not self._is_uuid(row[0]) or not self._is_uuid(row[1])
+                or row[0].lower() != output.lower() or row[1].lower() != project.lower()
+                or output.lower() == project.lower() or (len(row) > 7 and row[7])):
+            raise ImageResultError("Image record not confirmed", image_diagnostic("lookup_record"))
+
+        # 동영상 상태 필드가 없는 이미지의 경우 UUID에 결합된 동일 원본만 검증 단계로 넘긴다.
+        # HTTP 200 응답을 실제 크기로 디코딩하기 전까지는 생성 성공으로 처리하지 않는다.
+        status, _ = self._parse_flow_media_status(row)
+        repeated_image = (
+            len(row) == 7 and isinstance(row[2], str) and row[3:5] == [None, None]
+            and isinstance(row[5], list) and len(row[5]) > 10 and isinstance(row[6], list)
+        )
+        if status != FLOW_MEDIA_STATUS_READY and not (repeated_image and row[5][8] is None):
+            raise ImageResultError("Image state not confirmed", image_diagnostic("lookup_record"))
+        try:
+            url = self._unique_image_url(row, repeated_output=output if repeated_image else None)
+        except ValueError:
+            raise ImageResultError(
+                "Ambiguous image record", image_diagnostic("lookup_record")
+            ) from None
+        if not url:
+            raise ImageResultError("Missing original image", image_diagnostic("lookup_record"))
+        return url
+
     async def get_media(
         self,
         at: str,
@@ -323,11 +342,13 @@ class CurrentFlowClientMixin:
         token_id: Optional[int] = None,
         project_id: Optional[str] = None,
         operation_id: Optional[str] = None,
+        verified_image: bool = False,
     ) -> dict:
         normalized_name = self._normalize_media_name(media_name)
         normalized_operation = self._normalize_media_name(operation_id or "")
         payload = await self._current_rpc(
             rpc_id="as29s",
+            **({"single_send": True} if verified_image else {}),
             argument=[normalized_operation or normalized_name],
             google_cookies=google_cookies,
             token_id=token_id,
@@ -336,6 +357,16 @@ class CurrentFlowClientMixin:
                 f"/project/{project_id}/edit/{normalized_name}" if project_id else None
             ),
         )
+        if verified_image:
+            if isinstance(payload, list) and len(payload) == 1 and isinstance(payload[0], list):
+                payload = payload[0]
+            media_url = self._verified_image_record(payload, normalized_name, project_id)
+            return {
+                "name": payload[0],
+                "projectId": payload[1],
+                "image": {"generatedImage": {"fifeUrl": media_url}},
+                "frontendRpc": "as29s",
+            }
         media_url = self._find_media_url(payload)
         project_id = (
             str(payload[1] or "")
@@ -639,6 +670,19 @@ class CurrentFlowClientMixin:
         )
         return uploaded
 
+    @staticmethod
+    def _uncertain_image_result(error, accepted: bool, started_at: float) -> ImageResultError:
+        # 내부 단계가 남긴 진단을 유지하고, 없을 때만 응답 형태로 단계를 정한다.
+        diagnostic = getattr(error, "diagnostic", None) if isinstance(error, ImageResultError) else None
+        if diagnostic is None:
+            stage = "unclassified"
+            if accepted:
+                stage = "generate_layout" if isinstance(error, ValueError) else "result_processing"
+            diagnostic = image_diagnostic(stage)
+        if diagnostic["elapsedMs"] is None:
+            diagnostic = dict(diagnostic, elapsedMs=max(0, int((time.time() - started_at) * 1000)))
+        return ImageResultError(diagnostic=diagnostic)
+
     async def generate_image(
         self,
         at: str,
@@ -655,6 +699,7 @@ class CurrentFlowClientMixin:
         segment_edits: Optional[List[Any]] = None,
         image_resolution: Optional[Any] = None,
         image_count: int = 1,
+        verified_image: bool = False,
     ) -> tuple[dict, str, Dict[str, Any]]:
         # Older internal callers may still use the retired Nano Banana 2 key.
         # Update it before submission; never retry an unavailable current model
@@ -664,7 +709,7 @@ class CurrentFlowClientMixin:
         if model_name not in self.CURRENT_IMAGE_MODELS:
             raise ValueError(f"Unsupported Flow image model: {model_name}")
         await self._frontend_cookie(google_cookies, token_id)
-        max_retries = max(1, int(self._get_runtime_config().flow_max_retries or 1))
+        max_retries = 1 if verified_image else max(1, int(self._get_runtime_config().flow_max_retries or 1))
         trace: Dict[str, Any] = {"max_retries": max_retries, "generation_attempts": []}
         last_error: Optional[Exception] = None
         cookie_storage = await self._resolve_flow_frontend_cookie_storage(
@@ -700,6 +745,7 @@ class CurrentFlowClientMixin:
                 session_id = str(uuid.uuid4()).upper()
                 payload = await self._current_rpc(
                     rpc_id="ogiZ0b",
+                    **({"single_send": True} if verified_image else {}),
                     argument=self._build_frontend_image_generation_argument(
                         project_id=project_id,
                         prompt=prompt,
@@ -713,7 +759,7 @@ class CurrentFlowClientMixin:
                         image_resolution=image_resolution,
                         image_count=image_count,
                     ),
-                    google_cookies=google_cookies,
+                    google_cookies=cookie_storage if verified_image else google_cookies,
                     token_id=token_id,
                     project_id=project_id,
                     timeout=max(
@@ -723,20 +769,43 @@ class CurrentFlowClientMixin:
                 submission_accepted = True
                 result = await self._resolve_frontend_image_generation_response(
                     payload,
+                    **({"verified_inputs": image_inputs or []} if verified_image else {}),
                     google_cookies=cookie_storage,
                     token_id=token_id,
                     project_id=project_id,
                 )
-                # Flow returns at most four images per generation.
-                for item in result.get("media", []):
-                    if isinstance(item, dict):
-                        await self.record_media_origin(item.get("name"), token_id, project_id, "generate")
+                # 검증 전 후보 ID는 영구 저장하지 않는다.
+                if not verified_image:
+                    for item in result.get("media", []):
+                        if isinstance(item, dict):
+                            await self.record_media_origin(item.get("name"), token_id, project_id, "generate")
                 attempt["success"] = True
                 attempt["duration_ms"] = int((time.time() - started_at) * 1000)
                 trace["generation_attempts"].append(attempt)
                 trace["final_success_attempt"] = retry_attempt + 1
                 return result, session_id, trace
             except Exception as error:
+                if verified_image and isinstance(error, (ImageRefusedError, ImageNotSentError)):
+                    if getattr(error, "code", None) == UNUSUAL_ACTIVITY_CODE:
+                        # 재시도 없이 캡차 브라우저의 복구만 요청한다.
+                        try:
+                            await self._notify_browser_captcha_error(
+                                browser_id=browser_id, project_id=project_id,
+                                error_reason=error.code, error_message=error.code,
+                            )
+                        except Exception as notify_error:
+                            # 복구 알림이 실패해도 거절 결과는 그대로 전달한다.
+                            debug_logger.log_warning(
+                                f"[CAPTCHA] {type(notify_error).__name__}"
+                            )
+                    raise error
+                if verified_image and (
+                    submission_accepted or getattr(error, "outcome_unknown", False)
+                    or getattr(error, "submission_uncertain", False)
+                ):
+                    # except 블록 밖에서 던져 원문이 담긴 예외가 __context__로 남지 않게 한다.
+                    last_error = self._uncertain_image_result(error, submission_accepted, started_at)
+                    break
                 last_error = error
                 attempt["success"] = False
                 attempt["error"] = str(error)[:240]

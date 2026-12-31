@@ -28,6 +28,7 @@ from ..core.config import (
     is_yes_style_captcha_method,
 )
 from .flow_current import CurrentFlowClientMixin
+from .flow_errors import GuardedTransportError, as_transport_error
 from .flow_frontend import FlowFrontendMixin
 from .flow_cookies import FlowCookieJar
 
@@ -702,6 +703,7 @@ class _FlowClientBase(FlowFrontendMixin):
         redact_sensitive_logs: bool = False,
         impersonate: str = "chrome",
         cookie_jar: Optional[CookieJar] = None,
+        single_send: bool = False,
         response_headers_out: Optional[Dict[str, str]] = None,
     ) -> str:
         """执行原始文本请求（如 SSE），返回响应文本。
@@ -842,7 +844,7 @@ class _FlowClientBase(FlowFrontendMixin):
             if redact_sensitive_logs
             else (raw_body if raw_body is not None else json_data)
         )
-        if config.debug_enabled:
+        if config.debug_enabled and not single_send:
             if isinstance(fingerprint, dict):
                 proxy_for_log = proxy_url if proxy_url else "direct"
                 debug_logger.log_info(
@@ -869,6 +871,9 @@ class _FlowClientBase(FlowFrontendMixin):
                 session_kwargs.update(
                     curl_options={CurlOpt.COOKIE: extra}, allow_redirects=not bool(extra)
                 )
+            if single_send:
+                # 조회용 세션은 리디렉션을 따르거나 서명된 요청 정보를 기록하지 않는다.
+                session_kwargs.update(allow_redirects=False, verify=True)
             async with AsyncSession(**session_kwargs) as session:
                 if method.upper() == "GET":
                     response = await session.get(
@@ -891,6 +896,8 @@ class _FlowClientBase(FlowFrontendMixin):
                         request_kwargs["json"] = json_data
                     response = await session.post(url, **request_kwargs)
 
+                if single_send and response.status_code != 200:
+                    raise GuardedTransportError(http_status=response.status_code)
                 if cookie_jar is not None:
                     # 兼容自定义/旧版 flow_frontend：缺少该方法时跳过快照回写
                     updater = getattr(self, "_update_flow_cookie_jar", None)
@@ -905,7 +912,7 @@ class _FlowClientBase(FlowFrontendMixin):
                 duration_ms = (time.time() - start_time) * 1000
                 response_text = response.text
 
-                if config.debug_enabled:
+                if config.debug_enabled and not single_send:
                     debug_logger.log_response(
                         status_code=response.status_code,
                         headers={} if redact_sensitive_logs else dict(response.headers),
@@ -949,6 +956,8 @@ class _FlowClientBase(FlowFrontendMixin):
                 return response_text
 
         except Exception as e:
+            if single_send:
+                raise as_transport_error(e) from None
             error_msg = str(e)
             if "HTTP Error" not in error_msg and not any(
                 x in error_msg for x in ["PUBLIC_ERROR", "INVALID_ARGUMENT"]
