@@ -3,6 +3,7 @@
 import asyncio
 import base64
 from contextlib import aclosing
+from contextvars import ContextVar
 from collections import OrderedDict
 import hashlib
 import json
@@ -13,6 +14,7 @@ import time
 import weakref
 from pathlib import Path
 from typing import Optional, AsyncGenerator, Callable, List, Dict, Any, Tuple, Union
+from urllib.parse import urlparse
 
 import anyio
 
@@ -33,7 +35,7 @@ from ..core.account_tiers import (
 from ..core.model_resolver import MODEL_SUPPORTED_ASPECTS, MODEL_SUPPORTED_SIZES
 from .file_cache import FileCache, ImageCacheError
 from .flow_cookies import FlowCookieJar
-from .flow_current import is_content_policy_error
+from .flow_current import is_content_policy_error, is_same_image_model
 from .flow_errors import (
     DAILY_QUOTA_CODE,
     POLICY_CODES,
@@ -44,6 +46,9 @@ from .flow_errors import (
     ImageResultError,
     image_diagnostic,
 )
+
+# 응답의 model 필드. 요청을 시작할 때 카탈로그 ID로 채우고, 다른 모델이 실행되면 그 이름으로 바꾼다.
+_RESPONSE_MODEL: ContextVar[str] = ContextVar("flow_response_model", default="flow2api")
 
 # media_id -> (token_id, project_id) of completed videos. Extend must run on the same account and project
 # as the source clip, otherwise Google returns NOT_FOUND (code=[5]) when projects or tokens rotate.
@@ -1924,6 +1929,14 @@ def source_video_validation_error(model_config: dict, count: int) -> Optional[st
     return None
 
 
+def _public_image_model(upstream_model: str) -> str:
+    """상위 모델명을 공개 모델 ID로 바꾼다. 공개 ID가 없으면 허용 목록의 이름을 그대로 쓴다."""
+    for name in ("nano-banana-3", "gemini-3.1-flash-image", "gemini-3.1-flash-lite-image", "gemini-3.0-pro-image"):
+        if is_same_image_model(MODEL_CONFIG[name]["model_name"], upstream_model):
+            return name
+    return upstream_model
+
+
 class GenerationHandler:
     """统一生成处理器"""
 
@@ -2242,6 +2255,8 @@ class GenerationHandler:
             stream: 是否流式输出
             source_videos: Omni 视频编辑的源视频 (bytes, 最多 1 个)
         """
+        # 같은 핸들러가 여러 요청을 동시에 처리하므로 응답의 모델명은 요청별 컨텍스트에 둔다.
+        _RESPONSE_MODEL.set(model)
         start_time = time.time()
         token = None
         generation_type = None
@@ -3410,11 +3425,78 @@ class GenerationHandler:
                     f"[UPLOAD_CACHE] 清理上传缓存失败: {type(exc).__name__}"
                 )
 
+    async def _upsample_verified_image(
+        self, media_id, token, project_id, resolution, session_id, tier
+    ) -> Optional[str]:
+        """이미 만들어진 이미지를 확대한다. 실패하면 None을 반환하고, 호출부가 검증된 원본을 전달한다."""
+        max_retries = config.flow_max_retries
+        for attempt in range(max_retries):
+            try:
+                value = await self.flow_client.upsample_image(
+                    at=token.at,
+                    project_id=project_id,
+                    media_id=media_id,
+                    target_resolution=resolution,
+                    user_paygate_tier=tier,
+                    session_id=session_id,
+                    token_id=token.id,
+                    google_cookies=getattr(token, "google_cookies", None),
+                    verified_image=True,
+                )
+            except ImageResultError:
+                raise
+            except Exception as error:
+                # 예외 원문은 로그나 스트림에 남기지 않는다.
+                debug_logger.log_error(
+                    f"[UPSAMPLE] 放大失败 (尝试 {attempt + 1}/{max_retries}): {type(error).__name__}"
+                )
+                if self.flow_client._get_retry_reason(str(error)) and attempt < max_retries - 1:
+                    await asyncio.sleep(1)
+                    continue
+                return None
+            if value and not str(value).startswith("https://"):
+                raise ImageResultError(
+                    "Unverified upsample result", image_diagnostic("upsample_result")
+                )
+            return str(value) if value else None
+        return None
+
+    async def _deliver_verified_images(
+        self, entries, token, project_id, model_config, response_state,
+        *, upsample_resolution, base_size, session_id, tier,
+    ) -> Tuple[List[str], List[str], str]:
+        """이미지 1~4장을 순서대로 확대하고 검증한다. 주소, 실제 전달 등급, 목표 등급을 반환한다."""
+        target = base_size
+        if upsample_resolution:
+            target = "4K" if "4K" in upsample_resolution else "2K"
+        # 4K 여러 장은 응답 하나에 담기에 너무 크다. 캐시가 꺼져 있어도 파일로 전달한다.
+        persist = config.cache_enabled or (target == "4K" and len(entries) > 1)
+        sources = []
+        for media_id, url in entries:
+            upscaled = None
+            if upsample_resolution:
+                upscaled = await self._upsample_verified_image(
+                    media_id, token, project_id, upsample_resolution, session_id, tier
+                )
+            if upscaled:
+                sources.append((upscaled, target, "image_delivery"))
+            else:
+                # 확대에 실패해 원본으로 돌아온 경우에는 전달 실패의 원인도 확대 단계다.
+                sources.append((url, base_size, "upsample_result" if upsample_resolution else "image_delivery"))
+        if len({urlparse(url).path.lower() for url, _, _ in sources}) != len(sources):
+            raise ImageResultError("Repeated image result", image_diagnostic("result_processing"))
+        urls = [
+            await self._deliver_verified_image(
+                url, model_config, size, response_state, persist=persist, stage=stage
+            )
+            for url, size, stage in sources
+        ]
+        return urls, [size for _, size, _ in sources], target
+
     async def _deliver_verified_image(
-        self, url, model_config, resolution, response_state, stage="image_delivery"
+        self, url, model_config, resolution, response_state, *, persist, stage
     ):
         try:
-            persist = config.cache_enabled
             value = await self.file_cache.cache_signed_image(
                 url, model_config["aspect_ratio"], resolution, persist=persist
             )
@@ -3594,9 +3676,6 @@ class GenerationHandler:
                     normalized_image_count = max(1, min(4, int(image_count)))
                 except (TypeError, ValueError):
                     normalized_image_count = 1
-            if verified_image and normalized_image_count != 1:
-                yield self._generation_error_response(generation_result, "Expected one image", 400)
-                return
             if normalized_image_count > 1:
                 extra_gen_kwargs["image_count"] = normalized_image_count
 
@@ -3756,10 +3835,78 @@ class GenerationHandler:
                 )
                 if item_url:
                     image_entries.append((item.get("name"), str(item_url)))
-            if verified_image and len(image_entries) != 1:
-                raise ImageResultError(
-                    "Ambiguous image response", image_diagnostic("result_processing")
+            if verified_image:
+                if len(image_entries) != normalized_image_count:
+                    raise ImageResultError(
+                        "Ambiguous image response", image_diagnostic("result_processing")
+                    )
+                upstream_model = result.get("upstreamModel")
+                if upstream_model and not is_same_image_model(
+                    upstream_model, model_config["model_name"]
+                ):
+                    # 요청한 모델 대신 실제로 실행된 모델을 응답의 model 필드에 적는다.
+                    _RESPONSE_MODEL.set(_public_image_model(upstream_model))
+                if upsample_resolution:
+                    await self._update_request_log_progress(
+                        request_log_state,
+                        token_id=token.id,
+                        status_text="upsampling_image",
+                        progress=82,
+                    )
+                    if stream:
+                        yield self._create_stream_chunk("正在放大并验证图片...\n")
+                delivery_started_at = time.time()
+                final_urls, delivered_sizes, target_size = await self._deliver_verified_images(
+                    image_entries, token, project_id, model_config, response_state,
+                    upsample_resolution=upsample_resolution,
+                    base_size="2K" if native_2k_used else "1K",
+                    session_id=generation_session_id,
+                    tier=normalized_tier,
                 )
+                if image_trace is not None:
+                    image_trace["upsample_ms" if upsample_resolution else "cache_image_ms"] = int(
+                        (time.time() - delivery_started_at) * 1000
+                    )
+                # 로그 상태에는 로컬 파일 주소만 남긴다. 서명 주소와 인라인 이미지는 넣지 않는다.
+                stored_url = next((u for u in final_urls if not u.startswith("data:")), None)
+                response_state["url"] = stored_url
+                assets = {
+                    "type": "image",
+                    "origin_image_url": None,
+                    "final_image_url": stored_url,
+                    "delivered_sizes": delivered_sizes,
+                }
+                extra_fields: Dict[str, Any] = {"delivered_sizes": delivered_sizes}
+                if upstream_model:
+                    assets["upstream_model"] = extra_fields["upstream_model"] = upstream_model
+                if native_2k_used:
+                    assets["native_2k"] = True
+                if upsample_resolution:
+                    assets["upscaled_image"] = upscaled = {
+                        "resolution": target_size, "url": stored_url, "delivery_mode": "verified_png",
+                    }
+                    failed = [i for i, size in enumerate(delivered_sizes) if size != target_size]
+                    if failed:
+                        upscaled.update(
+                            failed=True, fallback_indices=failed,
+                            delivery_mode="origin_fallback" if len(failed) == len(final_urls)
+                            else "partial_fallback",
+                        )
+                response_state["generated_assets"] = assets
+                self._mark_generation_succeeded(generation_result)
+                if stream:
+                    yield self._create_stream_chunk(
+                        "\n\n".join(f"![Generated Image]({u})" for u in final_urls),
+                        finish_reason="stop",
+                        extra=extra_fields,
+                    )
+                else:
+                    yield self._create_completion_response(
+                        final_urls if len(final_urls) > 1 else final_urls[0],
+                        media_type="image",
+                        extra=extra_fields,
+                    )
+                return
             if not image_entries:
                 yield self._generation_error_response(
                     generation_result, "生成结果为空", 502
@@ -3770,7 +3917,7 @@ class GenerationHandler:
             origin_urls = [url for _, url in image_entries]
             response_state["generated_assets"] = {
                 "type": "image",
-                "origin_image_url": None if verified_image else image_url,
+                "origin_image_url": image_url,
             }
             if len(origin_urls) > 1:
                 response_state["generated_assets"]["origin_image_urls"] = origin_urls
@@ -3860,7 +4007,7 @@ class GenerationHandler:
                 response_state["urls"] = final_urls
                 response_state["generated_assets"] = {
                     "type": "image",
-                    "origin_image_url": None if verified_image else image_url,
+                    "origin_image_url": image_url,
                     "origin_image_urls": origin_urls,
                     "final_image_url": final_urls[0],
                     "final_image_urls": final_urls,
@@ -3944,27 +4091,18 @@ class GenerationHandler:
                             # 2K/4K 图片统一落盘为真实文件，日志里只保留链接。
                             response_state["generated_assets"] = {
                                 "type": "image",
-                                "origin_image_url": None if verified_image else image_url,
+                                "origin_image_url": image_url,
                                 "upscaled_image": {"resolution": resolution_name},
                             }
 
-                            if verified_image and not str(encoded_image).startswith("https://"):
-                                raise ImageResultError(
-                                    "Unverified upsample result", image_diagnostic("upsample_result")
-                                )
                             if str(encoded_image).startswith("https://"):
-                                if verified_image:
-                                    encoded_image = await self._deliver_verified_image(
-                                        encoded_image, model_config, resolution_name, response_state
-                                    )
-                                stored_url = None if encoded_image.startswith("data:") else encoded_image
-                                response_state["url"] = stored_url
+                                response_state["url"] = encoded_image
                                 response_state["generated_assets"]["upscaled_image"][
                                     "url"
-                                ] = stored_url
+                                ] = encoded_image
                                 response_state["generated_assets"]["upscaled_image"][
                                     "delivery_mode"
-                                ] = ("verified_png" if verified_image else "frontend_url")
+                                ] = "frontend_url"
                                 self._mark_generation_succeeded(generation_result)
                                 if stream:
                                     yield self._create_stream_chunk(
@@ -4068,17 +4206,14 @@ class GenerationHandler:
                                 )
                             break  # 空结果不重试
 
-                    except (ImageResultError, ImageCacheError):
-                        raise
                     except Exception as e:
-                        retry_reason = self.flow_client._get_retry_reason(str(e))
-                        # 검증 모델은 예외 원문을 로그나 스트림에 남기지 않는다.
-                        error_str = type(e).__name__ if verified_image else str(e)
+                        error_str = str(e)
                         debug_logger.log_error(
                             f"[UPSAMPLE] 放大失败 (尝试 {retry_attempt + 1}/{max_retries}): {error_str}"
                         )
                         
                         # 检查是否是可重试错误（403、reCAPTCHA、超时等）
+                        retry_reason = self.flow_client._get_retry_reason(error_str)
                         if retry_reason and retry_attempt < max_retries - 1:
                             if stream:
                                 yield self._create_stream_chunk(
@@ -4109,13 +4244,7 @@ class GenerationHandler:
 
             final_urls: List[str] = list(origin_urls)
             cache_started_at = time.time()
-            if verified_image:
-                final_urls = [await self._deliver_verified_image(
-                    image_url, model_config, "2K" if native_2k_used else "1K", response_state,
-                    # 확대에 실패해 원본으로 돌아온 경우에는 전달 실패의 원인도 확대 단계다.
-                    stage="upsample_result" if upsample_resolution and media_id else "image_delivery",
-                )]
-            elif config.cache_enabled:
+            if config.cache_enabled:
                 await self._update_request_log_progress(
                     request_log_state,
                     token_id=token.id,
@@ -4169,13 +4298,13 @@ class GenerationHandler:
             # 返回结果
             # 存储URL用于日志记录
             local_url = final_urls[0]
-            response_state["url"] = None if verified_image and local_url.startswith("data:") else local_url
+            response_state["url"] = local_url
             if len(final_urls) > 1:
                 response_state["urls"] = final_urls
             final_assets = {
                 "type": "image",
-                "origin_image_url": None if verified_image else image_url,
-                "final_image_url": response_state["url"],
+                "origin_image_url": image_url,
+                "final_image_url": local_url,
             }
             if len(final_urls) > 1:
                 final_assets["origin_image_urls"] = origin_urls
@@ -5429,7 +5558,11 @@ class GenerationHandler:
     # ========== 响应格式化 ==========
 
     def _create_stream_chunk(
-        self, content: str, role: str = None, finish_reason: str = None
+        self,
+        content: str,
+        role: str = None,
+        finish_reason: str = None,
+        extra: Optional[Dict[str, Any]] = None,
     ) -> str:
         """创建流式响应chunk"""
         import json
@@ -5439,8 +5572,9 @@ class GenerationHandler:
             "id": f"chatcmpl-{int(time.time())}",
             "object": "chat.completion.chunk",
             "created": int(time.time()),
-            "model": "flow2api",
+            "model": _RESPONSE_MODEL.get(),
             "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+            **(extra or {}),
         }
 
         if role:
@@ -5458,6 +5592,7 @@ class GenerationHandler:
         content: Any,
         media_type: str = "image",
         is_availability_check: bool = False,
+        extra: Optional[Dict[str, Any]] = None,
     ) -> str:
         """创建非流式响应
 
@@ -5500,7 +5635,7 @@ class GenerationHandler:
             "id": f"chatcmpl-{int(time.time())}",
             "object": "chat.completion",
             "created": int(time.time()),
-            "model": "flow2api",
+            "model": _RESPONSE_MODEL.get(),
             "choices": [
                 {
                     "index": 0,
@@ -5511,6 +5646,7 @@ class GenerationHandler:
         }
         if extra_urls:
             response["urls"] = extra_urls
+        response.update(extra or {})
 
         return json.dumps(response, ensure_ascii=False)
 
@@ -5661,7 +5797,7 @@ class GenerationHandler:
             request_body = json.dumps(request_data, ensure_ascii=False)
             if operation == "generate_image":
                 response_data = response_data.copy()
-                for key in ("url", "generated_assets"):
+                for key in ("url", "urls", "generated_assets"):
                     if key in response_data:
                         response_data[key] = self._image_log_value(response_data[key])
             response_body = json.dumps(response_data, ensure_ascii=False)

@@ -115,10 +115,13 @@ class CatalogI18nAndFileCachePerfTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r1.status_code, 200)
         self.assertEqual(r2.status_code, 200)
         self.assertEqual(r3.status_code, 200)
-        # 기존 공개 모델 10개와 Lyra 전용 모델 15개를 각각 검증한다.
+        # 기존 공개 모델 10개와 Lyra 전용 모델 42개를 각각 검증한다.
         variants = {
             f"gemini-nano-banana-3-{aspect}{size}"
-            for aspect in ("landscape", "portrait", "square", "four-three", "three-four")
+            for aspect in (
+                "landscape", "portrait", "square", "four-three", "three-four", "two-three", "three-two",
+                "four-five", "five-four", "ultrawide", "one-four", "four-one", "one-eight", "eight-one",
+            )
             for size in ("", "-2k", "-4k")
         }
         for names in (

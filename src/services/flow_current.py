@@ -61,6 +61,11 @@ def _safe_updated_flow_cookies(owner, original) -> str:
         return str(original or "").strip()
 
 
+def is_same_image_model(name: str, other: str) -> bool:
+    """_VERTEX는 같은 모델의 서빙 경로를 가리키는 표기이므로 비교에서 뺀다."""
+    return name.removesuffix("_VERTEX") == other.removesuffix("_VERTEX")
+
+
 def is_content_policy_error(error: Any) -> bool:
     """Content/safety policy refusal from Flow — client-side 400, not a token fault."""
     text = str(error or "").lower()
@@ -365,6 +370,7 @@ class CurrentFlowClientMixin:
                 "name": payload[0],
                 "projectId": payload[1],
                 "image": {"generatedImage": {"fifeUrl": media_url}},
+                "upstreamModels": self._upstream_image_models(payload),
                 "frontendRpc": "as29s",
             }
         media_url = self._find_media_url(payload)
@@ -671,6 +677,14 @@ class CurrentFlowClientMixin:
         return uploaded
 
     @staticmethod
+    def _executed_image_model(sent: str, names, prompt: str) -> Optional[str]:
+        """응답이 밝힌 모델명을 고른다. 요청과 다른 이름이 한 행에라도 있으면 그 이름이 우선한다."""
+        # 프롬프트가 모델명과 같은 글자이면 응답에 되돌아온 프롬프트일 수 있어 세지 않는다.
+        found = sorted(set(names) - {str(prompt or "").strip()})
+        other = [name for name in found if not is_same_image_model(name, sent)]
+        return next(iter(other or found), None)
+
+    @staticmethod
     def _uncertain_image_result(error, accepted: bool, started_at: float) -> ImageResultError:
         # 내부 단계가 남긴 진단을 유지하고, 없을 때만 응답 형태로 단계를 정한다.
         diagnostic = getattr(error, "diagnostic", None) if isinstance(error, ImageResultError) else None
@@ -769,13 +783,18 @@ class CurrentFlowClientMixin:
                 submission_accepted = True
                 result = await self._resolve_frontend_image_generation_response(
                     payload,
-                    **({"verified_inputs": image_inputs or []} if verified_image else {}),
+                    **({"verified_inputs": image_inputs or [], "verified_count": image_count}
+                       if verified_image else {}),
                     google_cookies=cookie_storage,
                     token_id=token_id,
                     project_id=project_id,
                 )
                 # 검증 전 후보 ID는 영구 저장하지 않는다.
-                if not verified_image:
+                if verified_image:
+                    result["upstreamModel"] = self._executed_image_model(
+                        model_name, result.pop("upstreamModels", ()), prompt
+                    )
+                else:
                     for item in result.get("media", []):
                         if isinstance(item, dict):
                             await self.record_media_origin(item.get("name"), token_id, project_id, "generate")
@@ -887,6 +906,7 @@ class CurrentFlowClientMixin:
         session_id: Optional[str] = None,
         token_id: Optional[int] = None,
         google_cookies: Optional[str] = None,
+        verified_image: bool = False,
     ) -> str:
         # Each protected RPC uses the selected provider and its own action token.
         token, browser_id = await self._get_recaptcha_token(
@@ -940,7 +960,8 @@ class CurrentFlowClientMixin:
 
             # LcEY2c may return only an operation UUID. It is not a media ID.
             new_id = self._upsampled_media_id(payload, result, resolution)
-            if new_id and new_id not in (normalized_media, project_id):
+            # 검증 모델의 결과는 바이트를 확인하기 전에 출처로 기록하지 않는다.
+            if not verified_image and new_id and new_id not in (normalized_media, project_id):
                 await self.record_media_origin(new_id, token_id, project_id, "upsample")
             return result
         finally:

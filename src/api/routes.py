@@ -788,6 +788,15 @@ def _request_generation_extras(request: Any) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _check_verified_thinking(model: str, *extras: Dict[str, Any]) -> None:
+    """검증 모델은 low, medium, high만 받는다. 계정 선택이나 업로드 전에 거부한다."""
+    if not MODEL_CONFIG.get(model, {}).get("verified_image"):
+        return
+    values = [value for item in extras for value in item["raw_thinking_levels"]]
+    if any(value not in ("low", "medium", "high") for value in values) or len(set(values)) > 1:
+        raise HTTPException(status_code=400, detail="thinkingLevel must be one of low, medium, high")
+
+
 async def _normalize_openai_request(
     request: ChatCompletionRequest,
 ) -> NormalizedGenerationRequest:
@@ -805,6 +814,7 @@ async def _normalize_openai_request(
         images = await _append_openai_reference_images(model, request.messages, images)
         if len(images) != initial_image_count:
             model = _resolve_request_model(request.model, request, images=images)
+        _check_verified_thinking(model, extras)
         return NormalizedGenerationRequest(
             model=model,
             prompt=prompt,
@@ -827,6 +837,11 @@ async def _normalize_openai_request(
         )
         normalized = await _normalize_gemini_request(request.model, gemini_request)
         normalized.messages = request.messages
+        _check_verified_thinking(
+            normalized.model, extras, _request_generation_extras(gemini_request)
+        )
+        if normalized.thinking_level is None:
+            normalized.thinking_level = extras.get("thinking_level")
         if extras.get("image_count") is not None:
             normalized.image_count = extras["image_count"]
             normalized.separate_image_choices = extras["separate_image_choices"]
@@ -850,6 +865,7 @@ async def _normalize_gemini_request(
     video_media_id = _extract_gemini_video_media_id(request, request.contents)
     source_videos = _extract_source_videos_from_gemini_contents(request.contents)
     resolved_model = _resolve_request_model(model, request, images=images)
+    _check_verified_thinking(resolved_model, extras)
     _validate_source_videos(resolved_model, source_videos)
     system_instruction = _extract_text_from_gemini_content(request.systemInstruction)
     model_config = MODEL_CONFIG.get(resolved_model)
@@ -1502,7 +1518,7 @@ async def _iterate_gemini_stream(
                     return
 
                 event = await _convert_openai_stream_chunk_to_gemini_event(
-                    payload, response_model
+                    payload, payload.get("model") or response_model
                 )
                 if event:
                     yield event
@@ -1676,7 +1692,9 @@ async def generate_content(
 
         _expand_image_choices(payload, normalized)
         return JSONResponse(
-            content=await _build_gemini_success_payload(payload, normalized.model)
+            content=await _build_gemini_success_payload(
+                payload, payload.get("model") or normalized.model
+            )
         )
 
     except HTTPException as exc:

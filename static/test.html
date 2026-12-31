@@ -233,7 +233,10 @@ const FALLBACK_MODELS = {
   "gemini-flow-segments": "Flow Object Segmentation",
 };
 
-for (const aspect of ["landscape", "portrait", "square", "four-three", "three-four"]) {
+for (const aspect of [
+  "landscape", "portrait", "square", "four-three", "three-four", "two-three", "three-two",
+  "four-five", "five-four", "ultrawide", "one-four", "four-one", "one-eight", "eight-one",
+]) {
   for (const size of ["", "-2k", "-4k"]) {
     FALLBACK_MODELS["gemini-nano-banana-3-" + aspect + size] = "Nano Banana 3";
   }

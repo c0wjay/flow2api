@@ -954,7 +954,7 @@ class OfficialGeminiAndRestRouteTests(unittest.TestCase):
                         "id": "chatcmpl-1",
                         "object": "chat.completion",
                         "created": 1,
-                        "model": "flow2api",
+                        "model": model,
                         "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
                     }
                 )

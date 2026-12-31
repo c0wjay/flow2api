@@ -38,7 +38,7 @@ from ..core.browser_runtime_status import (
     progress_runtime_prepare,
     start_runtime_prepare,
 )
-from ..core.monitoring import build_public_health_snapshot
+from ..core.monitoring import IMAGE_CONTRACT, build_public_health_snapshot
 from ..services.token_manager import TokenManager
 from ..services.proxy_manager import ProxyManager
 from ..services.concurrency_manager import ConcurrencyManager
@@ -1750,7 +1750,11 @@ async def health_check():
     try:
         return await build_public_health_snapshot(db)
     except Exception:
-        return {"backend_running": True, "has_active_tokens": False}
+        return {
+            "backend_running": True,
+            "image_contract": IMAGE_CONTRACT,
+            "has_active_tokens": False,
+        }
 
 
 @router.get("/api/stats")

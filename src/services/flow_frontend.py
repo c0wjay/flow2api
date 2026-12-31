@@ -801,27 +801,37 @@ class FlowFrontendMixin:
                     count += 1
         raise ValueError("Ambiguous image response")
 
-    async def _resolve_frontend_image_generation_response(
-        self,
-        payload: Any,
-        *,
-        google_cookies: Optional[str] = None,
-        token_id: Optional[int] = None,
-        project_id: Optional[str] = None,
-        verified_inputs: Optional[List[Dict]] = None,
-    ) -> Dict[str, Any]:
-        """Normalize ogiZ0b output and resolve unresolved UUID items via as29s get_media.
+    def _upstream_image_models(self, payload: Any) -> List[str]:
+        """응답에서 허용 목록의 모델명과 글자 전체가 같은 문자열만 찾는다. 다른 원문은 꺼내지 않는다."""
+        found = set()
+        stack = [(payload, 0)]
+        for _ in range(20_000):
+            if not stack:
+                break
+            item, depth = stack.pop()
+            if isinstance(item, str):
+                if item in self.CURRENT_IMAGE_MODELS:
+                    found.add(item)
+            elif isinstance(item, (list, dict)) and depth < 20:
+                children = list(item.values() if isinstance(item, dict) else item)
+                stack.extend((child, depth + 1) for child in children[:4096])
+        return sorted(found)
 
-        When Google returns capability URLs (e.g. lh3.googleusercontent.com/asb/...)
-        instead of inline signed flow-content.google/image/... URLs, fetch the signed
-        download URL for each unresolved UUID while preserving item order and skipping
-        get_media calls for items that already resolved inline.
-        """
-        if verified_inputs is not None:
-            if (not isinstance(payload, list) or not payload or not isinstance(payload[0], list)
-                    or len(payload[0]) != 1 or not self._is_uuid(project_id) or not token_id):
-                raise ValueError("Ambiguous image owner or row")
-            row = payload[0][0]
+    def _check_verified_rows(self, payload, project_id, token_id, inputs, count) -> None:
+        """요청한 장수만큼의 결과가 모두 확인된 형태일 때만 통과시킨다."""
+        if (not isinstance(payload, list) or not payload or not isinstance(payload[0], list)
+                or len(payload[0]) != count or not self._is_uuid(project_id) or not token_id):
+            raise ValueError("Ambiguous image owner or row")
+        entries = self._extract_frontend_image_entries(payload)
+        if len(entries) != count:
+            raise ValueError("Unconfirmed image candidate")
+        excluded = {project_id.lower()}
+        for ref in inputs:
+            names = [self._normalize_frontend_image_media_id(ref[k]) for k in ("name", "mediaId") if k in ref]
+            if not names or any(not self._is_uuid(name) for name in names):
+                raise ValueError("Unconfirmed input")
+            excluded.update(name.lower() for name in names)
+        for row, (media_id, image_url) in zip(payload[0], entries):
             if not isinstance(row, list) or not row or not self._is_uuid(row[0]):
                 raise ValueError("Invalid output UUID")
             direct = self._unique_image_url(row)
@@ -835,27 +845,47 @@ class FlowFrontendMixin:
                         slot = slot[index]
                     if not isinstance(slot, str) or not slot.startswith("https://lh3.googleusercontent.com/asb/"):
                         raise ValueError("Unconfirmed capability origin")
-        entries = self._extract_frontend_image_entries(payload)
-        if verified_inputs is not None:
-            if len(entries) != 1 or not self._is_uuid(entries[0][0]) or (entries[0][1] or None) != direct:
+            if not self._is_uuid(media_id) or (image_url or None) != direct:
                 raise ValueError("Unconfirmed image candidate")
-            excluded = {project_id.lower()}
-            for ref in verified_inputs:
-                names = [self._normalize_frontend_image_media_id(ref[k]) for k in ("name", "mediaId") if k in ref]
-                if not names or any(not self._is_uuid(name) for name in names):
-                    raise ValueError("Unconfirmed input")
-                excluded.update(name.lower() for name in names)
-            if entries[0][0].lower() in excluded:
+            if media_id.lower() in excluded:
                 raise ValueError("Image reference is not output")
+
+    async def _resolve_frontend_image_generation_response(
+        self,
+        payload: Any,
+        *,
+        google_cookies: Optional[str] = None,
+        token_id: Optional[int] = None,
+        project_id: Optional[str] = None,
+        verified_inputs: Optional[List[Dict]] = None,
+        verified_count: int = 1,
+    ) -> Dict[str, Any]:
+        """Normalize ogiZ0b output and resolve unresolved UUID items via as29s get_media.
+
+        When Google returns capability URLs (e.g. lh3.googleusercontent.com/asb/...)
+        instead of inline signed flow-content.google/image/... URLs, fetch the signed
+        download URL for each unresolved UUID while preserving item order and skipping
+        get_media calls for items that already resolved inline.
+        """
+        verified = verified_inputs is not None
+        if verified:
+            self._check_verified_rows(
+                payload, project_id, token_id, verified_inputs, verified_count
+            )
+        entries = self._extract_frontend_image_entries(payload)
         unresolved_ids = [
             media_id
             for media_id, image_url in entries
             if not image_url and self._is_uuid(media_id)
         ]
 
+        upstream_models = set(self._upstream_image_models(payload)) if verified else set()
         get_media = getattr(self, "get_media", None)
         if not unresolved_ids or not callable(get_media):
-            return self._normalize_frontend_image_generation_response(payload)
+            normalized = self._normalize_frontend_image_generation_response(payload)
+            if verified:
+                normalized["upstreamModels"] = sorted(upstream_models)
+            return normalized
 
         get_media_kwargs = self._build_get_media_kwargs(
             get_media,
@@ -863,7 +893,7 @@ class FlowFrontendMixin:
             token_id=token_id,
             project_id=project_id,
         )
-        if verified_inputs is not None:
+        if verified:
             get_media_kwargs["verified_image"] = True
         resolved_urls: Dict[str, str] = {}
         used_as29s = False
@@ -876,7 +906,7 @@ class FlowFrontendMixin:
                     **get_media_kwargs,
                 )
             except Exception as exc:
-                if verified_inputs is not None or self._is_frontend_auth_error(exc):
+                if verified or self._is_frontend_auth_error(exc):
                     raise
                 last_get_media_error = exc
                 debug_logger.log_warning(
@@ -887,6 +917,8 @@ class FlowFrontendMixin:
             if image_url:
                 resolved_urls[self._frontend_image_entry_key(media_id)] = image_url
                 used_as29s = True
+            if verified:
+                upstream_models.update(resolved.get("upstreamModels") or ())
 
         media: List[Dict[str, Any]] = []
         for media_id, inline_url in entries:
@@ -906,10 +938,13 @@ class FlowFrontendMixin:
                 raise last_get_media_error
             raise RuntimeError("Flow frontend image RPC returned no downloadable media")
 
-        return {
+        resolved_result = {
             "media": media,
             "frontendRpc": "ogiZ0b+as29s" if used_as29s else "ogiZ0b",
         }
+        if verified:
+            resolved_result["upstreamModels"] = sorted(upstream_models)
+        return resolved_result
 
     @staticmethod
     def _normalize_frontend_segments_response(payload: Any) -> Dict[str, Any]:

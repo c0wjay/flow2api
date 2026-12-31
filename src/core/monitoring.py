@@ -543,6 +543,11 @@ async def render_main_metrics(
     return generate_latest(MAIN_REGISTRY)
 
 
+# Lyra 클라이언트가 확인하는 검증 이미지 계약의 버전.
+# 2: 14개 비율, 이미지 1~4장, 사고 수준, 실제 실행 모델과 전달 등급 보고.
+IMAGE_CONTRACT = 2
+
+
 async def build_public_health_snapshot(db: Any) -> dict[str, Any]:
     rows = await db.get_all_tokens_with_stats()
     now = datetime.now(timezone.utc)
@@ -573,6 +578,7 @@ async def build_public_health_snapshot(db: Any) -> dict[str, Any]:
 
     return {
         "backend_running": True,
+        "image_contract": IMAGE_CONTRACT,
         "has_active_tokens": active_tokens > 0,
         "total_tokens": len(rows),
         "active_tokens": active_tokens,

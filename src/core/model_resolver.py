@@ -124,7 +124,7 @@ ASPECT_RATIO_MAP = {
 # 每个基础模型支持的 aspectRatio 列表
 # 如果请求的 ratio 不在支持列表中，降级到默认值
 MODEL_SUPPORTED_ASPECTS = {
-    "gemini-nano-banana-3": ["landscape", "portrait", "square", "four-three", "three-four"],
+    "gemini-nano-banana-3": list(ALL_IMAGE_ASPECTS),
     "gemini-3.0-pro-image": list(ALL_IMAGE_ASPECTS),
     "gemini-3.1-flash-image": list(ALL_IMAGE_ASPECTS),
     "gemini-3.1-flash-lite-image": list(ALL_IMAGE_ASPECTS),
@@ -741,6 +741,8 @@ def extract_generation_extras(request: Any) -> Dict[str, Any]:
         extra_top = {}
 
     thinking_level = None
+    # 값이 있기만 하면 거짓으로 평가되는 값도 원문 그대로 모은다. 검증 모델이 엄격하게 확인한다.
+    raw_thinking_levels: List[Any] = []
     segment_edits = None
     response_mime_type = None
     project_id = None
@@ -760,8 +762,12 @@ def extract_generation_extras(request: Any) -> Dict[str, Any]:
             raw_mime = _read_value(cfg, "responseMimeType", "response_mime_type")
             if raw_mime:
                 response_mime_type = str(raw_mime).strip().lower()
+        thinking_cfg = _read_value(cfg, "thinkingConfig", "thinking_config")
+        raw_thinking_levels += [
+            _read_value(thinking_cfg, "thinkingLevel", "thinking_level"),
+            _read_value(cfg, "thinkingLevel", "thinking_level"),
+        ]
         if not thinking_level:
-            thinking_cfg = _read_value(cfg, "thinkingConfig", "thinking_config")
             raw_thinking = _read_value(
                 thinking_cfg, "thinkingLevel", "thinking_level"
             ) or _read_value(cfg, "thinkingLevel", "thinking_level")
@@ -804,6 +810,7 @@ def extract_generation_extras(request: Any) -> Dict[str, Any]:
                 )
             )
 
+    raw_thinking_levels += [extra_top.get("thinkingLevel"), extra_top.get("thinking_level")]
     if not thinking_level:
         raw_thinking = extra_top.get("thinkingLevel") or extra_top.get("thinking_level")
         if raw_thinking:
@@ -833,6 +840,7 @@ def extract_generation_extras(request: Any) -> Dict[str, Any]:
         "aspect_ratio": aspect_ratio,
         "image_size": image_size,
         "thinking_level": thinking_level,
+        "raw_thinking_levels": [value for value in raw_thinking_levels if value is not None],
         "segment_edits": segment_edits,
         "response_mime_type": response_mime_type,
         "image_count": image_count,

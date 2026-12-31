@@ -22,6 +22,8 @@ from ..core.logger import debug_logger
 
 
 _MAX_IMAGE_BYTES = 24 * 1024 * 1024
+# 1:1 4K 이미지는 1,670만 픽셀이라 PNG로는 24 MiB를 넘을 수 있다.
+_MAX_4K_IMAGE_BYTES = 64 * 1024 * 1024
 _IMAGE_ORIGIN = "flow-content.google"
 _IMAGE_RATIOS = {
     "IMAGE_ASPECT_RATIO_LANDSCAPE": 16 / 9,
@@ -29,6 +31,24 @@ _IMAGE_RATIOS = {
     "IMAGE_ASPECT_RATIO_SQUARE": 1.0,
     "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_THREE": 4 / 3,
     "IMAGE_ASPECT_RATIO_PORTRAIT_THREE_FOUR": 3 / 4,
+    "IMAGE_ASPECT_RATIO_PORTRAIT_TWO_THREE": 2 / 3,
+    "IMAGE_ASPECT_RATIO_LANDSCAPE_THREE_TWO": 3 / 2,
+    "IMAGE_ASPECT_RATIO_PORTRAIT_FOUR_FIVE": 4 / 5,
+    "IMAGE_ASPECT_RATIO_LANDSCAPE_FIVE_FOUR": 5 / 4,
+    "IMAGE_ASPECT_RATIO_ULTRAWIDE": 21 / 9,
+    "IMAGE_ASPECT_RATIO_PORTRAIT_ONE_FOUR": 1 / 4,
+    "IMAGE_ASPECT_RATIO_LANDSCAPE_FOUR_ONE": 4.0,
+    "IMAGE_ASPECT_RATIO_PORTRAIT_ONE_EIGHT": 1 / 8,
+    "IMAGE_ASPECT_RATIO_LANDSCAPE_EIGHT_ONE": 8.0,
+}
+# 한 변 기준의 하한은 처음 지원한 다섯 비율에만 맞는다. 8:1의 1K 출력은 2816x352다.
+_EDGE_FLOOR_ASPECTS = frozenset(list(_IMAGE_RATIOS)[:5])
+# 등급별 (변 길이 배율, 최대 픽셀 수, 나머지 비율의 최소 픽셀 수).
+# 나머지 비율에서 Flow 확대기의 실제 4K 크기는 확인되지 않아 4K도 2K 하한을 쓴다.
+_IMAGE_TIERS = {
+    "1K": (1, 5_308_416, 491_520),
+    "2K": (2, 9_437_184, 1_966_080),
+    "4K": (4, 24_000_000, 1_966_080),
 }
 
 
@@ -118,7 +138,8 @@ def _read_signed_image(url: str, aspect: str, resolution: str, diag: dict) -> by
     diag["stage"] = "request_shape"
     ratio = _IMAGE_RATIOS[aspect]
     # 요청 등급은 출력 픽셀 수와 일치하지 않을 수 있다. 실제 크기를 검증하고 보존한다.
-    scale, max_edge = {"1K": (1, 3072), "2K": (2, 4096), "4K": (4, 4096)}[resolution]
+    scale, max_pixels, min_pixels = _IMAGE_TIERS[resolution]
+    max_bytes = _MAX_4K_IMAGE_BYTES if resolution == "4K" else _MAX_IMAGE_BYTES
     target = parsed.path + "?" + parsed.query
     diag["stage"] = "tls_context"
     connection = HTTPSConnection(_IMAGE_ORIGIN, timeout=12, context=ssl.create_default_context())
@@ -159,16 +180,16 @@ def _read_signed_image(url: str, aspect: str, resolution: str, diag: dict) -> by
                     or (transfer and lengths) or len(lengths) > 1):
                 raise ValueError
             diag["stage"] = "declared_length"
-            if lengths and (not lengths[0].isdigit() or not 0 < int(lengths[0]) <= _MAX_IMAGE_BYTES):
+            if lengths and (not lengths[0].isdigit() or not 0 < int(lengths[0]) <= max_bytes):
                 raise ValueError
             data = io.BytesIO()
             deadline = time.monotonic() + 30
             diag["stage"] = "body_read"
             while True:
-                chunk = response.read1(min(65536, _MAX_IMAGE_BYTES + 1 - data.tell()))
+                chunk = response.read1(min(65536, max_bytes + 1 - data.tell()))
                 if time.monotonic() > deadline:
                     raise TimeoutError
-                if data.tell() + len(chunk) > _MAX_IMAGE_BYTES:
+                if data.tell() + len(chunk) > max_bytes:
                     diag["stage"] = "byte_cap"
                     raise ValueError
                 if not chunk:
@@ -191,8 +212,11 @@ def _read_signed_image(url: str, aspect: str, resolution: str, diag: dict) -> by
         if detected not in _IMAGE_FORMATS.values() or (fmt and detected != fmt):
             raise ValueError
         diag["stage"] = "dimensions"
-        if (min(w, h) < 512 * scale or max(w, h) < 960 * scale
-                or max(w, h) > max_edge or w * h > 24_000_000):
+        too_small = (
+            min(w, h) < 512 * scale or max(w, h) < 960 * scale
+            if aspect in _EDGE_FLOOR_ASPECTS else w * h < min_pixels
+        )
+        if too_small or w * h > max_pixels:
             raise ValueError
         diag["stage"] = "aspect"
         if abs(w / h / ratio - 1) > 0.05:
@@ -212,7 +236,7 @@ def _read_signed_image(url: str, aspect: str, resolution: str, diag: dict) -> by
         output = io.BytesIO()
         pixels.save(output, format="PNG")
         diag["stage"] = "png_cap"
-        if output.tell() > _MAX_IMAGE_BYTES:
+        if output.tell() > max_bytes:
             raise ValueError
         return output.getvalue()
 

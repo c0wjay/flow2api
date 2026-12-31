@@ -151,15 +151,15 @@ class SignedImageTests(unittest.IsolatedAsyncioTestCase):
         return err.diagnostic
 
     async def test_native_resolution_limits(self):
-        for tier, limit in (("1K", 3072), ("2K", 4096), ("4K", 4096)):
+        # 등급의 상한은 변 길이가 아니라 픽셀 수다. 16:9에서는 각각 이 크기가 마지막으로 통과한다.
+        for tier, size in (("1K", (3072, 1728)), ("2K", (4096, 2304)), ("4K", (6528, 3672))):
             with self.subTest(tier=tier):
-                size = (limit, limit * 9 // 16)
                 self.serve(response(image_bytes("JPEG", size), "image/jpeg"))
                 name = await self.cache.cache_signed_image(SIGNED, ASPECT, tier, persist=True)
                 with Image.open(self.root / name) as image:
                     image.load()
                     self.assertEqual((image.format, image.size), ("PNG", size))
-                self.serve(response(image_bytes("JPEG", (limit + 1, size[1])), "image/jpeg"))
+                self.serve(response(image_bytes("JPEG", (size[0] + 16, size[1])), "image/jpeg"))
                 with self.assertRaises(ImageCacheError) as error:
                     await self.cache.cache_signed_image(SIGNED, ASPECT, tier, persist=False)
                 self.assertEqual(error.exception.diagnostic["stage"], "dimensions")
@@ -380,7 +380,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         catalog = await routes.list_models("fixture")
         listed = {item["id"] for item in json.loads(catalog.body)["data"]}
         names = {name for name in MODEL_CONFIG if name.startswith("gemini-nano-banana-3-")}
-        self.assertEqual(len(names), 15)
+        self.assertEqual(len(names), 42)
         for name in names:
             self.assertEqual(resolve_model_name(name), name)
             self.assertTrue(MODEL_CONFIG[name]["verified_image"])

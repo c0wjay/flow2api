@@ -117,7 +117,7 @@ class ImageModelCatalogTests(unittest.TestCase):
         }
         self.assertEqual(len(primary), 56)
         self.assertEqual(len(lite), 56)
-        self.assertEqual(len(nb3), 15)
+        self.assertEqual(len(nb3), 42)
         for name, entry in nb3.items():
             counterpart = primary[name.replace(nb3_prefix, primary_prefix, 1)]
             self.assertEqual(entry["model_name"], "BELUGA_THINKING_MED")
