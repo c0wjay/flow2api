@@ -1,5 +1,6 @@
 """Docker availability checks for headed and headless browser captcha."""
 
+import ast
 import importlib.util
 import os
 import sys
@@ -100,6 +101,43 @@ class BrowserHeadlessTests(unittest.TestCase):
         with patch.dict(os.environ, {"DISPLAY": ":99"}):
             with self.assertRaisesRegex(RuntimeError, "ALLOW_DOCKER_HEADED_CAPTCHA"):
                 module.BrowserCaptchaService._check_available(None)
+
+    def test_init_message_matches_browser_headless_setting(self):
+        module, _ = self.load_browser_module(headless=True)
+        self.assertEqual(
+            module.format_browser_captcha_init_message(True),
+            "Browser captcha service initialized (headless mode)",
+        )
+        self.assertEqual(
+            module.format_browser_captcha_init_message(False),
+            "Browser captcha service initialized (headed mode)",
+        )
+
+        main_source = (Path(__file__).parents[1] / "src/main.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn(
+            'print("Browser captcha service initialized (headed mode)")', main_source
+        )
+        tree = ast.parse(main_source)
+        found_call = False
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "format_browser_captcha_init_message"
+                and len(node.args) == 1
+                and isinstance(node.args[0], ast.Attribute)
+                and isinstance(node.args[0].value, ast.Name)
+                and node.args[0].value.id == "config"
+                and node.args[0].attr == "browser_headless"
+            ):
+                found_call = True
+                break
+        self.assertTrue(
+            found_call,
+            "src/main.py must format startup log with format_browser_captcha_init_message(config.browser_headless)",
+        )
 
 
 if __name__ == "__main__":

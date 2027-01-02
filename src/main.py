@@ -188,11 +188,14 @@ async def lifespan(app: FastAPI):
             await browser_service.open_login_window()
             print("No active token found, opened login window for manual setup")
     elif captcha_config.captcha_method == "browser":
-        from .services.browser_captcha import BrowserCaptchaService
+        from .services.browser_captcha import (
+            BrowserCaptchaService,
+            format_browser_captcha_init_message,
+        )
 
         browser_service = await BrowserCaptchaService.get_instance(db)
         await browser_service.warmup_browser_slots()
-        print("Browser captcha service initialized (headed mode)")
+        print(format_browser_captcha_init_message(config.browser_headless))
 
     # Initialize concurrency manager
     await concurrency_manager.initialize(tokens)

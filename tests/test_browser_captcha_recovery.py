@@ -217,6 +217,96 @@ class BrowserRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.service._slot_recovery)
         self.browser.recycle_browser.assert_not_awaited()
 
+    async def test_unusual_activity_drains_recycles_cools_down_and_recovers(self):
+        ref = await self.lease()
+        await self.service.report_error(ref, "PUBLIC_ERROR_UNUSUAL_ACTIVITY")
+        state = self.service._slot_recovery[0]
+        self.assertTrue(state.needs_recycle)
+        self.assertEqual(state.reason, "unusual_activity")
+        self.assertEqual(state.phase, "draining")
+        self.assertEqual(state.failure_streak, 1)
+        stats = self.service.get_stats()
+        self.assertEqual(stats["risk_403_count"], 1)
+        self.assertEqual(stats["browsers"][0]["last_reason"], "unusual_activity")
+        self.browser.recycle_browser.assert_not_awaited()
+
+        await self.service.report_request_finished(ref, success=False)
+        await asyncio.wait_for(state.task, 0.2)
+        self.browser.recycle_browser.assert_awaited_once_with(
+            reason="unusual_activity", rotate_profile=True
+        )
+        self.assertFalse(state.needs_recycle)
+        self.assertEqual(state.recovery_count, 1)
+        self.assertEqual(state.phase, "cooldown")
+
+        # Retry arriving during cooldown waits on _slot_condition and probes cleanly.
+        retry_ref = await self.lease()
+        self.assertEqual(state.phase, "probe")
+        await self.service.report_request_finished(retry_ref, success=True)
+        self.assertEqual(state.phase, "ready")
+        self.assertEqual(state.failure_streak, 0)
+
+    async def test_unusual_activity_raw_http_body_recycles_via_submit_flow_request(self):
+        raw_body = (
+            ")]}'\n"
+            '[["wrb.fr","ogiZ0b",null,null,null,[7,"PUBLIC_ERROR_UNUSUAL_ACTIVITY"]]]'
+        )
+        self.browser.submit_flow_request = AsyncMock(
+            return_value={"status": 403, "text": raw_body}
+        )
+        response, _, _ = await self.service.submit_flow_request(
+            "project",
+            "IMAGE_GENERATION",
+            7,
+            "https://example.test/rpc",
+            "at-token",
+            {"prompt": "p"},
+            5,
+        )
+        self.assertEqual(response["status"], 403)
+        state = self.service._slot_recovery[0]
+        await asyncio.wait_for(state.task, 0.2)
+        self.assertEqual(state.reason, "unusual_activity")
+        self.browser.recycle_browser.assert_awaited_once_with(
+            reason="unusual_activity", rotate_profile=True
+        )
+        self.assertEqual(state.phase, "cooldown")
+
+    async def test_flow_client_unusual_activity_notification_recycles_real_browser_service(
+        self,
+    ):
+        client = FlowClient(proxy_manager=None)
+        ref = await self.lease()
+        with (
+            patch.object(
+                type(config),
+                "captcha_method",
+                new_callable=PropertyMock,
+                return_value="browser",
+            ),
+            patch.object(
+                BrowserCaptchaService,
+                "get_instance",
+                new=AsyncMock(return_value=self.service),
+            ),
+        ):
+            await client._notify_browser_captcha_error(
+                browser_id=ref,
+                project_id="project",
+                error_reason="PUBLIC_ERROR_UNUSUAL_ACTIVITY",
+                error_message="PUBLIC_ERROR_UNUSUAL_ACTIVITY",
+            )
+            state = self.service._slot_recovery[0]
+            self.assertEqual(state.reason, "unusual_activity")
+            self.assertEqual(state.phase, "draining")
+            await self.service.report_request_finished(ref, success=False)
+            await asyncio.wait_for(state.task, 0.2)
+
+        self.browser.recycle_browser.assert_awaited_once_with(
+            reason="unusual_activity", rotate_profile=True
+        )
+        self.assertEqual(state.phase, "cooldown")
+
     async def test_cooldown_waits_then_allows_single_probe(self):
         self.service._slot_recovery[0] = _SlotRecovery(
             phase="cooldown",

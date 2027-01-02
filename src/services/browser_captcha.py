@@ -73,6 +73,11 @@ DOCKER_HEADED_BLOCKED = IS_DOCKER and not ALLOW_DOCKER_HEADED
 BROWSER_ENVIRONMENT_PATCH_MARKER = "__flow2apiBrowserEnvironmentPatchInstalled__"
 
 
+def format_browser_captcha_init_message(browser_headless: bool) -> str:
+    mode = "headless" if browser_headless else "headed"
+    return f"Browser captcha service initialized ({mode} mode)"
+
+
 # ==================== playwright 自动安装 ====================
 def _run_pip_install(package: str, use_mirror: bool = False) -> bool:
     """运行 pip install 命令"""
@@ -4160,6 +4165,8 @@ class BrowserCaptchaService:
     @staticmethod
     def _is_recaptcha_rejection(error_text: str) -> bool:
         normalized = str(error_text or "").lower()
+        if "public_error_unusual_activity" in normalized:
+            return True
         return "recaptcha" in normalized and any(
             marker in normalized
             for marker in (
@@ -4261,7 +4268,11 @@ class BrowserCaptchaService:
                 state.failure_streak += 1
                 self._stats["api_403"] += 1
             state.needs_recycle = True
-            state.reason = "recaptcha_rejected"
+            state.reason = (
+                "unusual_activity"
+                if "public_error_unusual_activity" in str(error_reason or "").lower()
+                else "recaptcha_rejected"
+            )
             state.phase = "draining"
             state.cooldown_until = 0.0
             self._resume_recovery_locked(slot_id)
